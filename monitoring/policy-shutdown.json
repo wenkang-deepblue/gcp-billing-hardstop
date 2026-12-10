@@ -1,0 +1,22 @@
+{
+  "displayName": "Billing Hardstop: shutdown triggered",
+  "severity": "CRITICAL",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Billing was disabled (or would have been, in simulation mode)",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"billing-killer\" AND (jsonPayload.message=\"Billing disabled successfully.\" OR jsonPayload.message=\"Simulation mode enabled. Billing disable skipped.\")"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": { "period": "3600s" },
+    "autoClose": "86400s"
+  },
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "GCP Billing Hardstop: billing shutdown triggered",
+    "content": "The billing-killer function reached its budget and unlinked (or, in simulation mode, would have unlinked) the protected project from its billing account. Before relinking, raise or recreate the budget first, otherwise the next notification unlinks the project again. See the Recovery section of the README."
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "displayName": "Billing Hardstop: no budget notifications",
+  "severity": "ERROR",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "No budget notification received for 6 hours",
+      "conditionAbsent": {
+        "filter": "resource.type=\"cloud_run_revision\" AND metric.type=\"logging.googleapis.com/user/billing_hardstop_notifications\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "3600s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ],
+        "duration": "21600s",
+        "trigger": { "count": 1 }
+      }
+    }
+  ],
+  "alertStrategy": {
+    "autoClose": "86400s"
+  },
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "GCP Billing Hardstop: the pipeline looks broken",
+    "content": "Budgets send a notification several times a day even when there is no usage, but billing-killer has received none for 6 hours. Check that the budget is still connected to the Pub/Sub topic, that the trigger and the function exist, and that billing is still enabled on the project that hosts the function. While this lasts, the project is NOT protected."
+  }
+}

@@ -1,3 +1,8 @@
 .DS_Store
 __pycache__/
 *.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+# Your own project IDs, emails and numbers, never committed:
+.private-denylist

@@ -1,915 +1,398 @@
 # GCP Billing Hardstop
 
-This project provides an automated "Hard Stop" mechanism for Google Cloud Platform (GCP). It enhances the official GCP "Disable billing with budget notifications" approach. While it cannot guarantee absolutely zero overspend, it **maximizes your financial protection by automatically pulling the plug when a budget threshold is reached.**
+**English** | [简体中文](README.zh-CN.md)
 
-Reference: [Disable billing usage with notifications](https://cloud.google.com/billing/docs/how-to/disable-billing-with-notifications#functions_cap_billing_dependencies-python)
+An automatic circuit breaker for Google Cloud: when a budget is reached, a Cloud Run function **unlinks your project from its billing account**, so a leaked API key or a runaway AI agent cannot keep spending.
 
-## Background
+It builds on Google's official [Disable billing usage with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications) tutorial and hardens it for real use: simulation mode with a permission self-check, budget-ID scoping, idempotent handling of duplicate notifications, a credit-protection setup, alert policies that tell you when the breaker trips or breaks, and a tested recovery procedure.
 
-In the era of cloud computing and AI, developers face increasingly complex risks of runaway bills. This project is built to mitigate those risks.
+## Why
 
-### Why this project exists
-For solo developers and small teams, a **"Hard Stop" (absolute spending limit)** is not just a nice-to-have; it's a vital self-defense mechanism. 
-There are countless horror stories of developers waking up to massive bills because an API key was accidentally pushed to GitHub or exposed in frontend code. While GCP provides Budget Alerts, they are **only notifications**. If a malicious actor exploits your key while you are asleep, thousands of dollars could be spent before you even see the email. We need an **automated, forceful circuit breaker**, not just an alarm.
+Budget alerts only send email. If a key leaks while you sleep, or an autonomous agent (OpenClaw, AutoGPT and the like) loops on an LLM API, the bill can grow by thousands before you read the message. Solo developers and small teams need something that **acts**.
 
-### The New Threat: Runaway AI Agents
-Beyond traditional key leaks, the AI boom introduces a brand new threat vector. 
-Autonomous AI agents (such as OpenClaw, AutoGPT, etc.) are granted the ability to call LLM APIs continuously. If an agent encounters a logic bug, falls into an infinite loop, or hallucinates, it can uncontrollably consume massive amounts of tokens in minutes.
-In this "autonomous rampage" scenario, even if your API key is perfectly secure, your own program could drain your wallet instantly due to extreme concurrency.
+Since October 2026, Google Cloud also offers native **spend caps** for a few services (see [Defense in depth](#defense-in-depth)). They are the fastest layer for AI APIs, but each cap covers a single service in a single project. This project remains the **project-wide backstop**: it stops everything, including Compute Engine, Cloud SQL, storage and any service that spend caps don't cover.
 
-### How this project stops the bleeding
-GCP does not offer a native "shut down when funds are exhausted" toggle. However, we can build a "physical billing cut-off" programmatically.
-The core logic is:
-1. **Monitor Spend:** Use GCP Cloud Billing Budgets to monitor costs in real-time. When it hits 100% of your defined threshold, it emits a Pub/Sub message.
-2. **Trigger Action:** The over-budget message triggers a serverless function (Cloud Run Functions).
-3. **Pull the Plug:** The function calls the Cloud Billing API to **forcefully unlink your project from its Billing Account**.
+## How it works
 
-This is akin to "sawing off the branch you're sitting on": once unlinked, GCP will automatically shut down all paid resources in that project—including the very function that just executed the shutdown. Through this brutal but effective method, even in the worst-case scenario of a leak or an AI agent going rogue, your maximum financial loss is strictly capped near your predefined budget.
+```text
+Cloud Billing budget ──(several times a day)──▶ Pub/Sub topic ──▶ Cloud Run function ──▶ Cloud Billing API
+                                                                    stop_billing()          unlink project
+```
 
-## Architecture Overview
+1. A **budget** publishes its status to a Pub/Sub topic several times a day, even when nothing is spent.
+2. The **function** `stop_billing()` decodes each notification. When `costAmount >= budgetAmount`, it unlinks the project from its billing account.
+3. Without a billing account, Google stops the project's paid services, including this function.
 
-The solution consists of three components:
+What `main.py` adds on top of the official sample:
 
-1. **Cloud Billing Budget**: Monitors the cost and sends a programmatic notification when the threshold is reached.
-2. **Pub/Sub Topic**: Receives and forwards the budget notification.
-3. **Cloud Run Functions** (formerly Cloud Functions Gen2): Triggers the `stop_billing()` function in `main.py`, calling the Cloud Billing API to unlink the billing account from the project.
+| Feature | Why it matters |
+|---|---|
+| `SIMULATE_DEACTIVATION=true` by default, with a **permission self-check** | A dry run tells you whether the service account could really unlink the project, instead of finding out during a real incident. |
+| `EXPECTED_BUDGET_ID` | Acts only on the budgets you name. IDs are unique; display names can be duplicated or renamed. |
+| Idempotent | Notifications are delivered at least once and can arrive twice or out of order. Billing status is checked before every unlink. |
+| Retry only what can succeed | Malformed messages are logged and dropped; API and permission errors raise so that Pub/Sub retries them. |
+| Structured logs with stable messages | The [alert policies](#step-9-set-up-alerts) in `monitoring/` match on them. |
+| Unit tests | Every branch of the shutdown logic is tested without touching GCP. |
 
-**Once unlinked successfully, all paid resources within the project will be gradually shut down, including this function itself.**
+## Important limitations
 
-## Key Enhancements in This Project
+1. **It is not real-time.** Notifications arrive several times a day, but the cost data behind them can lag by several hours. A burst of usage is often reported 3 to 6 hours after it happened. Set the budget **below** the most you can afford to lose.
+2. **It is destructive.** Unlinking stops every service in the project, free-tier services included. Google warns that resources "might be irretrievably deleted". Back up anything you cannot lose.
+3. **Recovery is manual and can be slow.** After relinking, Google says resources can take up to 24 hours to come back, and some services need a manual restart. See [Recovery](#recovery-after-a-shutdown).
+4. **It is not a replacement for key hygiene, quotas and least privilege.** See [Defense in depth](#defense-in-depth).
 
-Compared to the official GCP example, `main.py` in this repository includes several robustness enhancements:
+## Choose your budget setup
 
-1. **Reliable Project Identification**: Searches for the target project ID in the order of `TARGET_PROJECT_ID` -> `GCP_PROJECT` -> `GOOGLE_CLOUD_PROJECT` -> Metadata Server.
-2. **Strict Message Validation**: Validates required fields and safely parses amounts using `Decimal` to avoid type errors or dirty data execution.
-3. **Idempotency Checks**: Verifies if billing is already disabled before attempting to unlink, preventing redundant API calls.
-4. **Optional Budget Isolation**: Uses `EXPECTED_BUDGET_NAME` to ensure the function only reacts to specific budget alerts, reducing the risk of misfires.
-5. **Enterprise-Grade Observability**: Utilizes JSON structured logging for better tracing in Cloud Logging.
-6. **Explicit Error Handling**: Raises exceptions on critical failures rather than silently failing, allowing the platform to recognize the failure and trigger retries.
+Decide what "too much" means before you create anything.
 
-## Important Limitations
+| Your situation | Setup | What it stops |
+|---|---|---|
+| You pay with real money and want a monthly ceiling | **A. Monthly cap**: one monthly budget, credits *not* subtracted | Usage worth more than X this month, whether credits or cash pay for it |
+| You have promotional credits on an **upgraded (paid)** billing account and never want to spend real money | **B. Credit protection**: two budgets, both connected to the function | 1. Credits are about to run out (keeps a buffer). 2. Any real-money spend appears. |
 
-While highly effective, you must understand the natural boundaries of this mechanism:
+Why setup B uses two budgets:
 
-1. **It is NOT a Real-Time Hard Gate**: Budget notifications have an inherent delay. Therefore, it cannot guarantee the project will shut down at *exactly* the defined dollar amount. [GCP documentation](https://cloud.google.com/billing/docs/how-to/disable-billing-with-notifications#functions_cap_billing_dependencies-python) explicitly states this.
-2. **It is a Destructive Action**: Unlinking a billing account affects ALL services in the project, including Free Tier services and this function itself.
-3. **It Does NOT Replace Key Governance**: API key restrictions, IAM minimum privilege, and quotas are still your first line of defense.
+- **Credit guard.** A custom period that starts today and has no end date, so it never resets. It subtracts every credit type except promotional credits, so its cost equals "what is being paid with promotional credits". Set the amount to **remaining credits − buffer**. When it fires, only the buffer is left.
+- **Paid guard.** A monthly budget that subtracts all credits, so its cost is real money only. Set it to a token amount such as 1 USD. It catches what the credit guard misses: credits that expire early, SKUs that credits don't cover, or a balance you read wrong.
 
-**Best Practice:** Set your budget amount **LOWER** than the maximum loss you can tolerate to leave a buffer for billing delays.
+> A billing account that is still a **free trial** (not upgraded) is never charged real money: it stops when the trial credits run out. You need this project once you upgrade.
 
 ## Prerequisites
 
-According to GCP documentation: *"You can't disable billing on a project that's locked to a billing account."*
-Please verify that your project is not locked to a billing account:
+- **The project must not be locked to its billing account.** Google: "You can't disable billing on a project that's locked to a billing account." Check in the console under `Billing` → `Account management`, then the three dots next to your project. If `Lock billing` is not greyed out, the project is not locked.
 
-Navigation path: Hamburger menu (or search `billing` in the top search bar) -> `Billing` -> `Account Management` -> Click the three dots under `Actions` on the right side of your project. If `Lock billing` is NOT grayed out, your project is not locked. If it is locked, you must unlock it first (Requires `Billing Account Administrator` permissions, and sometimes `Organization Administrator`).
+  ![billing_unlocking](/snapshots/billing_unlocking.png)
 
-![billing_unlocking](/snapshots/billing_unlocking.png)
+- **You need** Owner (or equivalent) on the project, and **Billing Account Administrator** on the billing account, to grant the permissions below.
+- Run all commands in **Cloud Shell** (the `>_` icon at the top right of the console) unless noted otherwise.
 
-## Step 1: Enable Necessary APIs
+  ![cloud_shell](/snapshots/cloud_shell.png)
 
-Open the **Cloud Shell** (the terminal icon `>_` at the top right of the GCP Console).
-Execute the following command (unless specified otherwise, run all commands in this guide in Cloud Shell):
+## Deployment
+
+Set these once per Cloud Shell session. Every command below uses them.
 
 ```bash
-gcloud services enable billingbudgets.googleapis.com \
-    pubsub.googleapis.com \
-    cloudfunctions.googleapis.com \
-    cloudbuild.googleapis.com \
-    run.googleapis.com \
-    cloudbilling.googleapis.com
+PROJECT_ID=YOUR_PROJECT_ID
+BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX   # Billing > Account management
+REGION=us-central1
+gcloud config set project "$PROJECT_ID"
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+SA="billing-killer@${PROJECT_ID}.iam.gserviceaccount.com"
 ```
 
-## Step 2: Create a Pub/Sub Topic
+### Step 1: Enable the APIs
 
-It is recommended to use one dedicated Pub/Sub topic per budget to minimize misfire risks.
+```bash
+gcloud services enable billingbudgets.googleapis.com cloudbilling.googleapis.com \
+    cloudresourcemanager.googleapis.com pubsub.googleapis.com cloudfunctions.googleapis.com \
+    cloudbuild.googleapis.com run.googleapis.com eventarc.googleapis.com \
+    logging.googleapis.com monitoring.googleapis.com
+```
+
+### Step 2: Get the code
+
+```bash
+git clone https://github.com/wenkang-deepblue/gcp-billing-hardstop.git
+cd gcp-billing-hardstop
+```
+
+Only `main.py` and `requirements.txt` are needed at runtime.
+
+### Step 3: Create the Pub/Sub topic
+
+Use one dedicated topic per protected project, so that no other budget can reach the function by accident.
 
 ```bash
 gcloud pubsub topics create billing-alerts
 ```
 
-## Step 3: Prepare the Code Directory
+### Step 4: Create a dedicated service account and grant permissions
 
-- In Cloud Shell, create a directory and enter it:
+Don't run the function as the default Compute Engine service account. Anything else in the project that runs as that account would then hold billing-account permissions too.
 
-    ```bash
-    mkdir billing-killer && cd billing-killer
-    ```
-
-- Create the `requirements.txt` file:
-
-    ```bash
-    nano requirements.txt
-    ```
-    Copy and paste the content from `requirements.txt` in this repository. Press `Ctrl+O` to save, `Enter` to confirm, and `Ctrl+X` to exit.
-
-## Step 4: Prepare `main.py`
-
-- Create the `main.py` file:
-    ```bash
-    nano main.py
-    ```
-    Copy and paste the content from `main.py` in this repository. Press `Ctrl+O` to save, `Enter` to confirm, and `Ctrl+X` to exit.
-
-- The function supports the following environment variables (see the **Appendix** for how to manage them):
-
-    ### Required
-    1. `TARGET_PROJECT_ID`: Explicitly specify the Project ID to protect.
-
-    ### Testing (Crucial for first deployment)
-    2. `SIMULATE_DEACTIVATION`: Whether to simulate the action without actually disabling billing.
-       - `true`: Only logs the intent, does not unlink billing. (Enable this first)
-       - `false`: Physically unlinks the billing account upon triggering.
-
-    ### Optional but Recommended
-    3. `EXPECTED_BUDGET_NAME`: Only accept notifications from a specific budget name. This value is the **Cloud Billing Budget Name** (see Step 5), NOT the Pub/Sub topic name.
-
-       *Example:*
-       - Budget Name: `Hard-Stop-Budget`
-       - Pub/Sub Topic Name: `billing-alerts`
-       - Variable Setup: You set `EXPECTED_BUDGET_NAME=Hard-Stop-Budget` and connect this budget to the `billing-alerts` topic.
-
-## Step 5: Create Budget Alerts
-
-Perform these steps in the GCP Console UI:
-
-Navigation path: Hamburger menu -> `Billing` -> `Budgets & alerts` -> `Create budget`
-
-1. **Name**: Enter your budget name. **NOTE:** This exact name (case-sensitive) must be used in Step 7 for `EXPECTED_BUDGET_NAME`. Example: `Hard-Stop-Budget`.
-2. **Time range**: Select as needed, typically `Monthly`.
-3. **Projects**: Select the project you want to protect.
-4. **Services**: Leave as default (All services).
-5. **Savings / Credits**: **ATTENTION:** If you have free credits, it is recommended **NOT** to check `Free tier credits` and `Promotional credits`. 
-   - *If checked:* The alert calculates `(Actual Cost) - (Credits)`. If you set the threshold to $100 and have $300 in credits, the killswitch will only trigger when you have burned through all $300 credits PLUS $100 in actual cash.
-   - *If unchecked:* The alert triggers purely on usage value. It will trigger at $100 usage, which is completely covered by your credits, saving you from spending real money.
-6. **Amount**: Set your threshold based on your actual needs. Recommended to be **less than your maximum acceptable loss**.
-7. **Actions**: Check `Connect a Pub/Sub topic to this budget` and select the topic created in Step 2: `billing-alerts`.
-8. Click **Finish**.
-
-## Step 6: Grant Permissions to the Default Service Account
-
-Before granting permissions, get your `Project number` from the GCP Console Home dashboard:
-
-![Project number](/snapshots/project_number.png)
-
-**Note:** Replace `XXXXXXXXXXX` with your `Project number`, and `YOUR_PROJECT_ID` with your `Project ID` in the commands below.
-
-### 1. Grant `cloudbuild.builds.builder` role
 ```bash
-gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
- --member=serviceAccount:XXXXXXXXXXX-compute@developer.gserviceaccount.com \
- --role=roles/cloudbuild.builds.builder 
+gcloud iam service-accounts create billing-killer --display-name="Billing Hardstop"
+
+# Unlink permission. This is the role Google's tutorial grants.
+gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
+    --member="serviceAccount:$SA" --role=roles/billing.admin
+
+# Cloud Build builds the function as the default compute service account.
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+    --role=roles/cloudbuild.builds.builder
 ```
 
-### 2. Grant Pub/Sub Service Account the "Token Creator" role
-Pub/Sub needs to generate an identity token. Run the following command:
-```bash
-gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
-    --member="serviceAccount:service-XXXXXXXXXXX@gcp-sa-pubsub.iam.gserviceaccount.com" \
-    --role="roles/iam.serviceAccountTokenCreator"
-```
-
-### 3. Grant `Billing Account Administrator` role
-This is required for the function to physically detach the billing account.
-Navigation path: Hamburger menu -> `Billing` -> `Account Management` -> Right sidebar `Add principal` -> Enter your service account `XXXXXXXXXXX-compute@developer.gserviceaccount.com` -> Select role `Billing Account Administrator` -> `Save`.
+You can also grant the billing role in the console: `Billing` → `Account management` → `Add principal`, enter the service account, choose `Billing Account Administrator`, then `Save`.
 
 ![billing_management](/snapshots/billing_management.png)
 
-## Step 7: Deploy to Cloud Run Functions
+Billing Account Administrator is broad: it lets the account change budgets and permissions on the whole billing account. Unlinking only needs **one** of these permissions:
 
-**Note:** Replace `YOUR_PROJECT_ID` below with your actual Project ID.
+- `billing.resourceAssociations.delete` on the billing account, or
+- `resourcemanager.projects.deleteBillingAssignment` on the project (Project Billing Manager).
 
-For the initial deployment, **do not enable real deactivation**. Deploy with `SIMULATE_DEACTIVATION=true` to verify the message pipeline, permissions, and logs.
+Google's role table lists either one for unlinking, but its summary asks for roles on both sides. If you try a narrower setup, verify it with the [simulation test](#step-7-test-in-simulation-mode): the `Permission check.` log line reports what the account really has.
+
+> Only if Pub/Sub was enabled in your project **on or before April 8, 2021**, also run:
+> `gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com" --role=roles/iam.serviceAccountTokenCreator`
+
+### Step 5: Create the budget(s)
+
+Amounts must be in the **billing account's currency** (check `gcloud billing accounts describe "$BILLING_ACCOUNT_ID"`), and should be **whole numbers**: we have seen gcloud store `171.89` as 171 units plus 89 nanos.
+
+**Setup A: monthly cap**
+
+```bash
+gcloud billing budgets create --billing-account="$BILLING_ACCOUNT_ID" \
+    --display-name="Hard-Stop-Budget" \
+    --budget-amount=100USD \
+    --filter-projects="projects/$PROJECT_ID" \
+    --calendar-period=month \
+    --credit-types-treatment=exclude-all-credits \
+    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 \
+    --notifications-rule-pubsub-topic="projects/$PROJECT_ID/topics/billing-alerts"
+```
+
+`exclude-all-credits` means credits are **not** subtracted. A 100 USD budget then fires after 100 USD of usage, even if credits paid for all of it. If you choose `include-all-credits` instead, the budget fires only after credits are gone **and** 100 USD of real money has been spent.
+
+**Setup B: credit protection** (replace the amounts and the date)
+
+```bash
+# Credit guard: remaining promotional credits minus your buffer, counted from today.
+gcloud billing budgets create --billing-account="$BILLING_ACCOUNT_ID" \
+    --display-name="Credit-Guard" \
+    --budget-amount=280USD \
+    --filter-projects="projects/$PROJECT_ID" \
+    --start-date=2026-12-10 \
+    --credit-types-treatment=include-specified-credits \
+    --filter-credit-types=SUSTAINED_USAGE_DISCOUNT,COMMITTED_USAGE_DISCOUNT,COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE,DISCOUNT,FREE_TIER,SUBSCRIPTION_BENEFIT \
+    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 \
+    --notifications-rule-pubsub-topic="projects/$PROJECT_ID/topics/billing-alerts"
+
+# Paid guard: any real-money spend this month.
+gcloud billing budgets create --billing-account="$BILLING_ACCOUNT_ID" \
+    --display-name="Paid-Guard" \
+    --budget-amount=1USD \
+    --filter-projects="projects/$PROJECT_ID" \
+    --calendar-period=month \
+    --credit-types-treatment=include-all-credits \
+    --threshold-rule=percent=1.0 \
+    --notifications-rule-pubsub-topic="projects/$PROJECT_ID/topics/billing-alerts"
+```
+
+Read the remaining credits under `Billing` → `Credits`. That page shows amounts in the billing account's currency. Choose a buffer that covers a few hours of your worst-case usage, because cost data lags. Every time you add credits, raise the credit guard's amount.
+
+> **Credits are shared across the billing account.** If other projects use the same account, their usage is not counted by a budget that is filtered to this project. You can drop `--filter-projects` so the credit guard counts the whole account, but this function still unlinks only `TARGET_PROJECT_ID`. Projects that Firebase or AI Studio create for you are linked to the same account and are easy to miss.
+
+Write down the budget IDs for step 6:
+
+```bash
+gcloud billing budgets list --billing-account="$BILLING_ACCOUNT_ID" \
+    --format="table(displayName, name.basename())"
+```
+
+You can also create budgets in the console (`Billing` → `Budgets & alerts` → `Create budget`). Under `Actions`, tick `Connect a Pub/Sub topic to this budget` and choose `billing-alerts`.
+
+### Step 6: Deploy in simulation mode
+
+From the `gcp-billing-hardstop` directory, put your budget ID(s) in `EXPECTED_BUDGET_ID`, separated by spaces:
 
 ```bash
 gcloud functions deploy billing-killer \
     --gen2 \
-    --runtime python312 \
-    --region us-central1 \
+    --runtime=python313 \
+    --region="$REGION" \
+    --source=. \
+    --entry-point=stop_billing \
+    --trigger-topic=billing-alerts \
     --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
+    --service-account="$SA" \
+    --trigger-service-account="$SA" \
+    --max-instances=1 \
+    --set-env-vars="TARGET_PROJECT_ID=$PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_ID=YOUR_BUDGET_ID"
+
+# Let the trigger invoke the function.
+gcloud functions add-invoker-policy-binding billing-killer \
+    --region="$REGION" --member="serviceAccount:$SA"
 ```
 
-*Note: If prompted `API [eventarc.googleapis.com] not enabled`, enter `y` to confirm.*
+`--retry` matters: without it, a single transient failure drops the event.
 
-## Step 8: Grant the trigger permission to invoke Cloud Run
+### Step 7: Test in simulation mode
+
+Publish a fake over-budget notification. The attributes mimic what Cloud Billing sends:
+
 ```bash
-gcloud run services add-iam-policy-binding billing-killer \
-    --region=us-central1 \
-    --member="serviceAccount:XXXXXXXXXXX-compute@developer.gserviceaccount.com" \
-    --role="roles/run.invoker"
+gcloud pubsub topics publish billing-alerts \
+    --message='{"budgetDisplayName":"Hard-Stop-Budget","costAmount":100.5,"budgetAmount":100,"budgetAmountType":"SPECIFIED_AMOUNT","costIntervalStart":"2026-12-01T00:00:00Z","currencyCode":"USD"}' \
+    --attribute="budgetId=YOUR_BUDGET_ID,billingAccountId=$BILLING_ACCOUNT_ID,schemaVersion=1.0"
 ```
 
-## Step 9: Validate in Simulation Mode
+Then read the logs (wait about a minute):
 
-Verify that the notification reaches the function and is parsed correctly without causing real downtime.
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="billing-killer"' \
+    --freshness=10m --format="table(timestamp, severity, jsonPayload.message, jsonPayload.can_unlink)"
+```
 
-1. Keep `SIMULATE_DEACTIVATION=true`.
-2. Go to `Pub/Sub` to send a mock budget alert:
-   Navigation path: Hamburger menu -> `Pub/Sub` -> `Topics` -> Click `billing-alerts` -> `Messages` -> `Publish Message`.
+You should see, in order:
 
-   ![pub/sub](/snapshots/pub_sub.png)
+1. `Received budget notification.`
+2. `Budget threshold reached. Starting billing shutdown flow.`
+3. `Permission check.` with **`can_unlink` = `True`**. If it is `False`, fix the permissions from step 4 before going further.
+4. `Simulation mode enabled. Billing disable skipped.`
 
-   Copy-paste the JSON below into the `Message Body`. 
-   *Replace `YOUR_BUDGET_AMOUNT` with your threshold (e.g., 100) and `YOUR_COST_AMOUNT` with a value slightly higher (e.g., 100.5).*
+![cloud_run_logs](/snapshots/cloud_run_logs.png)
 
-   ```json
-   {
-       "budgetDisplayName": "Hard-Stop-Budget",
-       "costAmount": YOUR_COST_AMOUNT,
-       "costIntervalStart": "2026-03-01T00:00:00Z",
-       "budgetAmount": YOUR_BUDGET_AMOUNT,
-       "budgetAmountType": "SPECIFIED_AMOUNT",
-       "currencyCode": "USD"
-   }
+The highly recommended next step is a live drill: create an empty test project, set up a 1 USD budget and the function there with `SIMULATE_DEACTIVATION=false`, and watch it really unlink.
+
+### Step 8: Switch to live mode
+
+> **Never publish a fake over-budget message while live mode is on.** It will really unlink the project. Before switching, check in the logs that every test message has been processed: a failed test is retried, and in live mode the retry would act.
+
+```bash
+gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
+    --update-env-vars=SIMULATE_DEACTIVATION=false
+```
+
+From now on, when a notification arrives with `costAmount >= budgetAmount`, the project is unlinked.
+
+### Step 9: Set up alerts
+
+A breaker you don't hear about is half a breaker. `monitoring/` contains three alert policies:
+
+| Policy | Fires when |
+|---|---|
+| `policy-shutdown.json` | Billing was disabled (or would have been, in simulation mode). |
+| `policy-errors.json` | The function logs an error, for example missing permissions or billing disabled on the project that hosts the function. |
+| `policy-heartbeat.json` | **No budget notification arrived for 6 hours.** Budgets report several times a day even with no usage, so silence means the pipeline is broken: a deleted topic connection, a removed trigger, or a disabled host project. |
+
+```bash
+# 1. Email notification channel (or create one in Monitoring > Alerting > Edit notification channels).
+gcloud alpha monitoring channels create --display-name="Billing Hardstop" \
+    --type=email --channel-labels=email_address=YOU@EXAMPLE.COM
+CHANNEL=$(gcloud alpha monitoring channels list \
+    --filter='displayName="Billing Hardstop"' --format='value(name)')
+
+# 2. Log-based metric that counts received notifications (used by the heartbeat policy).
+gcloud logging metrics create billing_hardstop_notifications \
+    --description="Budget notifications received by billing-killer" \
+    --log-filter='resource.type="cloud_run_revision" AND resource.labels.service_name="billing-killer" AND jsonPayload.message="Received budget notification."'
+
+# 3. The three policies.
+for f in monitoring/policy-*.json; do
+  gcloud monitoring policies create --policy-from-file="$f" --notification-channels="$CHANNEL"
+done
+```
+
+If you renamed the function, replace `billing-killer` in the filters first. If creating the heartbeat policy fails because the metric can't be found, wait a minute for the new metric to propagate and run the loop again. The heartbeat alert starts working after the first notification arrives, which can take several hours after you create a budget.
+
+### Step 10: Checklist
+
+- [ ] The `Permission check.` log line showed `can_unlink` = `True`.
+- [ ] `SIMULATE_DEACTIVATION=false` (see `gcloud functions describe billing-killer --gen2 --region="$REGION"`).
+- [ ] `EXPECTED_BUDGET_ID` lists exactly the budgets connected to `billing-alerts`.
+- [ ] The budget amounts are in the billing account's currency and leave room for hours of reporting lag.
+- [ ] The three alert policies exist, and the email channel is verified.
+- [ ] The project is not locked to its billing account.
+- [ ] You did a live drill on a test project, or you accept the risk of not having done one.
+
+## Recovery after a shutdown
+
+> **Re-arm the budget first, then relink.** The budget is still over its amount. If you relink first, the next notification, usually within an hour, unlinks the project again.
+
+1. **Find the cause** under `Billing` → `Reports`, grouped by project and SKU. Fix it: revoke the key, stop the agent, delete the runaway resource.
+2. **Re-arm the budget.** Make its amount higher than the cost it has already counted:
+   - Monthly budget: raise the amount, or wait for it to reset on the 1st of next month.
+   - Credit guard: new amount = current cost shown on the budget + what you are willing to use from now on. Updating the amount keeps the budget ID, so `EXPECTED_BUDGET_ID` stays valid.
+
+   ```bash
+   gcloud billing budgets update BUDGET_ID --billing-account="$BILLING_ACCOUNT_ID" --budget-amount=NEW_AMOUNT
    ```
-   ![simulation_message](/snapshots/simulation_message.png)
 
-3. Check the logs in Cloud Run:
-   Navigation path: Hamburger menu -> `Cloud Run` -> Click `billing-killer` -> `Logs`.
-   You should see logs indicating:
-   - Received budget notification
-   - Budget threshold reached
-   - Simulation mode enabled. Billing disable skipped.
+3. **Switch to simulation mode before relinking:** `--update-env-vars=SIMULATE_DEACTIVATION=true`. Pub/Sub may still be redelivering an old over-budget message, for example one that failed earlier. In simulation mode such a message is handled harmlessly and then dropped; in live mode it would unlink the project again. Switch back to `false` only after the logs show a fresh `Current cost is still below budget.`
+4. **Relink:**
 
-   ![cloud_run_logs](/snapshots/cloud_run_logs.png)
+   ```bash
+   gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
+   ```
 
-   If these logs appear, your Pub/Sub-to-Function pipeline and environment variables are correctly configured.
+5. **Restart services.** Some resources can take up to 24 hours to come back, and some need a manual restart. Resources that Google deleted while billing was off cannot be recovered.
 
-## Step 10: Switch to Real Deactivation Mode
+## Configuration reference
 
-Once simulation is successful, deploy again with `SIMULATE_DEACTIVATION=false`. This will overwrite the simulation version.
+| Variable | Default | Meaning |
+|---|---|---|
+| `TARGET_PROJECT_ID` | project the function runs in | Project to unlink. Falls back to `GCP_PROJECT`, `GOOGLE_CLOUD_PROJECT`, then the metadata server. |
+| `SIMULATE_DEACTIVATION` | `true` | `true`: log and check permissions only. `false`: really unlink. |
+| `EXPECTED_BUDGET_ID` | *(empty: any budget)* | One or more budget IDs, separated by spaces or commas. Other budgets are ignored. **Recommended.** |
+| `EXPECTED_BUDGET_NAME` | *(empty)* | Exact budget display name. Kept for compatibility; prefer `EXPECTED_BUDGET_ID`. |
+
+Manage the variables from the code directory:
 
 ```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --runtime python312 \
-    --region us-central1 \
-    --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=false,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
+gcloud functions describe billing-killer --gen2 --region="$REGION" \
+    --format="yaml(serviceConfig.environmentVariables)"                     # view
+gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
+    --update-env-vars=SIMULATE_DEACTIVATION=true                              # change one
+gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
+    --remove-env-vars=EXPECTED_BUDGET_NAME                                    # remove one
 ```
 
-## Step 11: Post-Deployment Checklist
+## FAQ and pitfalls
 
-- [ ] Is the function deployed in the correct project?
-- [ ] Does `TARGET_PROJECT_ID` match the project you want to protect?
-- [ ] Does `EXPECTED_BUDGET_NAME` exactly match the name in the Budgets UI?
-- [ ] Are there any persistent permission errors in the Cloud Run logs?
-- [ ] **Highly Recommended:** Create a brand new, empty test project. Set the budget to $1, and execute a live drill to ensure it unlinks the billing account successfully.
+**Why did the shutdown happen hours after the usage spike?** Cost data lags. In one real case, a batch of LLM calls that ran 12:35–12:48 UTC showed up in the budget at 18:31 UTC. Size the buffer for that.
 
-## Expected Behavior on Trigger
+**The alert email says 100%, but the console says I still have 64% of my credits.** Budget percentages are relative to the **budget amount**, not to your total credits. In setup B, the credit guard's 100% means "only the buffer is left".
 
-When the killswitch successfully triggers:
-1. The target project is unlinked from the billing account.
-2. All paid resources inside the project begin to shut down.
-3. The `billing-killer` function itself will eventually become unavailable.
-4. **Recovery:** You must manually re-link the billing account and restart your services via the GCP Console.
+**Can I create a budget in another currency?** No. Budgets use the billing account's currency, and creating one in another currency fails with `INVALID_ARGUMENT`. The `Credits` page also shows the account's currency. A "$" sign there can mean HKD or SGD.
 
-## Common Causes of Failure
+**I relinked the project and it was unlinked again within the hour.** The budget was still exceeded. See [Recovery](#recovery-after-a-shutdown).
 
-If the killswitch fails to stop billing, check the following:
-1. `SIMULATE_DEACTIVATION` is still set to `true`.
-2. The service account lacks the `Billing Account Administrator` role.
-3. The project has a `Billing Lock` applied.
-4. `EXPECTED_BUDGET_NAME` has a typo.
-5. The budget notification hasn't been emitted yet by GCP (inherent delay).
-6. The function was deployed without the `--retry` flag, dropping the event on a temporary failure.
+**I host the function in a different project. Anything to watch?** That project's billing must stay healthy. If its billing is disabled, for example because it sits on a free-trial account that runs out, the function stops working and nothing is protected. The errors and heartbeat alerts catch this.
 
-## Final Reminders & Multi-Layer Defense
+**Can a notification be processed twice?** Yes: delivery is at least once. The function checks the billing status first, so a duplicate is harmless.
 
-This solution is an extremely effective **"Ultimate Circuit Breaker"** and **"Post-Incident Damage Control"** mechanism, but **you should never rely on it as your ONLY line of defense.** 
-Because GCP budget calculations naturally have latency, there is a window (minutes to hours) between the overspend occurring and the plug being pulled.
+**I got HTTP 429 "spend rate" errors from the Gemini API but I'm nowhere near my budget.** That comes from the Gemini API's own per-tier rate and spend limits, not from this project. See the [Gemini API rate limits](https://ai.google.dev/gemini-api/docs/rate-limits).
 
-To truly minimize risk, combine this killswitch with the following **Proactive Defenses**:
+## Defense in depth
 
-1. **Set API Quotas (Crucial for AI Agent Rampage)**:
-   In the GCP `Quotas` page, set hard caps on Requests Per Minute (RPM) and Tokens Per Day (TPD) for LLM APIs (like Gemini). If an autonomous agent enters an infinite loop, it will be blocked by the API gateway before it can rack up a massive bill.
-2. **Restrict API Keys by Origin**:
-   Lock your API keys to specific IP addresses, referrers (domains), or iOS/Android bundle IDs.
-3. **Restrict API Keys by Service**:
-   Limit the key so it can ONLY call specific APIs (e.g., restrict to Gemini API, blocking it from spinning up Compute Engine instances).
-4. **Principle of Least Privilege (PoLP)**:
-   Never grant `Owner` or `Editor` roles to service accounts out of convenience. Grant only the exact permissions needed for the task.
-5. **Environment Isolation**:
-   Keep experiments, unstable AI agents, and production workloads in separate GCP projects. Attach this killswitch to your experimental projects with a very low budget.
+This breaker is the last line, not the only one. Combine it with:
 
-## Appendix: Managing Environment Variables
+1. **Native spend caps** (generally available since October 31, 2026). A budget of type *Spend cap enforcement* pauses new usage of **one service in one project** once its monthly cost reaches the cap. Supported services: Gemini API, Gemini Enterprise Agent Platform (formerly Vertex AI), Cloud Run, and Cloud Run functions. Things to know:
+   - It counts **gross cost before credits**.
+   - It resets every month.
+   - It does not cover Compute Engine or Cloud SQL.
+   - For AI services it can react within minutes, much faster than this breaker.
+   - **Don't put a spend cap on Cloud Run functions in the project that hosts `billing-killer`**, or the cap can pause the breaker itself.
 
-*(Assuming function name `billing-killer` and region `us-central1`. Adjust if yours differ.)*
+   See [Google's documentation](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps).
+2. **Quotas.** Lower the request and token quotas of LLM APIs, and the vCPU and GPU quotas of experiment projects, under `IAM & Admin` → `Quotas`.
+3. **API key restrictions.** Limit each key to specific APIs and to specific IPs, referrers or app bundle IDs.
+4. **Least privilege.** Never give service accounts Owner or Editor for convenience.
+5. **Isolation.** Keep experiments and autonomous agents in their own projects, each with a low budget and its own breaker.
+6. **Cost anomaly detection.** Turn on alerts under `Billing` → `Anomalies`.
 
-### View Current Variables
+## Development
+
+There is no hosted CI: all checks run locally.
+
 ```bash
-gcloud functions describe billing-killer --gen2 --region us-central1
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+scripts/check.sh
 ```
 
-### Update a Single Variable
+`scripts/check.sh` runs ruff, the unit tests and `scripts/check_private_ids.py`, which fails on real billing account IDs or project numbers. The scanner also reads an optional, git-ignored `.private-denylist`: put your own project IDs and email addresses in it, one per line. To run all checks before every commit:
+
 ```bash
-gcloud functions deploy billing-killer --gen2 --region us-central1 \
-    --update-env-vars SIMULATE_DEACTIVATION=false
+ln -sf ../../scripts/check.sh .git/hooks/pre-commit
 ```
 
-### Remove a Variable
-```bash
-gcloud functions deploy billing-killer --gen2 --region us-central1 \
-    --remove-env-vars EXPECTED_BUDGET_NAME
-```
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-### Clear All Variables
-```bash
-gcloud functions deploy billing-killer --gen2 --region us-central1 --clear-env-vars
-```
+## License
 
-## Below is Chinese Version
-## 以下为中文版
-
-# GCP Billing Hardstop 部署说明
-
-这份文档对应当前仓库里的加固版 `main.py`。  
-它基于 Google 官方“预算通知触发后自动停用 billing”的思路做了增强，目标不是“绝对零超支”，而是**在预算通知到达后，尽最大限度自动止损**。
-
-参考官方文档：
-- [Disable billing usage with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications#functions_cap_billing_dependencies-python)
-
-## 背景
-
-在云服务和 AI 时代，开发者面临着更加复杂的账单失控风险。这个项目（GCP Billing Hardstop）正是为了应对这些风险而生。
-
-### 为什么会有这个项目 (Why)
-对于个人开发者或小团队来说，**“绝对硬性上限”（Hard Stop）**不仅是合理的，更是不可或缺的“防身手段”。
-
-在互联网上，因为 API Key 意外泄漏到 GitHub 或前端代码中，导致黑客恶意盗刷，让受害者一觉醒来“天塌了”、“房子归云平台了”的新闻屡见不鲜。
-
-虽然 GCP 官方提供了预算提醒（Budget Alerts），但它**只是通知**。想象一下，如果恶意盗刷发生在你深夜熟睡时，就算邮箱里收到了无数封超支报警，你也根本来不及处理。等你看到邮件时，账单可能已经飙升到了上万美元。我们需要的是**自动化的强制熔断机制**，而不是单纯的提醒。
-
-### 意料之外的新风险：失控的 AI Agent (What)
-除了传统的密钥被盗，如今我们还面临着一个全新的威胁场景。
-
-随着 AI 技术的爆发，各种全自动的 AI Agent（例如近期大火的 OpenClaw、AutoGPT 等）被广泛使用。这些 Agent 被赋予了自主调用大模型 API 的能力。如果由于逻辑 Bug、死循环，或者模型自身的幻觉，导致 Agent 进入了“疯狂调用”状态，它会在极短的时间内不受控制地消耗海量 Token。
-
-在这种“自主狂暴”的情况下，即便你的密钥没有泄露给任何人，你自己运行的程序也会因为极高的请求并发量，瞬间将你的钱包榨干。
-
-### 本项目如何为你止损 (How)
-GCP 本身并没有直接提供“余额用尽自动关机”的开关，但我们可以通过编程方式自己实现一个“账单物理切断器”。
-
-本项目的核心逻辑是：
-1. **监听费用**：利用 GCP 的预算提醒（Budgets）实时监控成本，并在达到 100% 阈值时触发一条 Pub/Sub 消息。
-
-2. **强制解绑**：收到超支消息后，立即触发无服务器函数（Cloud Run Functions）。
-
-3. **物理拔线**：该函数通过调用 Cloud Billing API，**直接将当前项目与其绑定的信用卡/结算账号（Billing Account）强制解绑**。
-
-这就好比“坐在树枝上锯树枝”：一旦解绑成功，GCP 会自动关停该项目下的所有付费资源（包括刚刚立下大功的这个停用程序本身）。通过这种“暴力但有效”的方式，即使出现最极端的盗刷或 Agent 暴走，你的最大经济损失也会被严格限制在设定的预算金额附近。
-
-## 方案概览
-
-整套方案由三部分组成：
-
-1. `Cloud Billing Budget`
-   当费用达到阈值时，发出程序化通知。
-
-2. `Pub/Sub Topic`
-   负责接收并转发预算通知。
-
-3. `Cloud Run Functions` (原 `Cloud Functions Gen2`)
-   触发 `main.py` 中的 `stop_billing()`，调用 Cloud Billing API 解除项目与 billing account 的绑定。
-
-**一旦解绑成功，项目中的付费资源会被陆续停掉，包括这个函数自己。**
-
-## 本项目代码相比官方示例的加固点
-
-当前 `main.py` 在官方思路基础上做了以下增强：
-
-1. 更稳地确定要保护的项目
-   支持按 `TARGET_PROJECT_ID` --> `GCP_PROJECT` --> `GOOGLE_CLOUD_PROJECT` --> metadata server 的顺序查找目标项目。
-
-2. 更严格地校验预算消息
-   会检查必要字段，并用 `Decimal` 比较金额，避免脏数据或类型问题导致误判。
-
-3. 更接近幂等
-   在真正解绑前，会先查询当前项目 billing 是否已经关闭。
-
-4. 可选的预算隔离
-   可通过 `EXPECTED_BUDGET_NAME` 只接受指定预算名的通知，降低误触发风险。
-
-5. 更好的失败可见性
-   使用结构化日志输出关键信息。
-
-6. 失败时显式抛错
-   不再只是打印错误后悄悄返回，便于平台识别此次执行失败。
-
-## 重要限制
-
-这套机制虽然有用，但必须接受它的天然边界：
-
-1. 它不是实时硬闸门
-
-    预算通知本身存在延迟，所以不能保证“恰好到 X 美元时立刻停机”。[Google 官方文档](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications#functions_cap_billing_dependencies-python)也明确写了这一点。
-
-2. 它是暴力止损
-
-    一旦解绑 billing，项目内所有付费服务都会受到影响，包括免费层级服务和当前函数本身。
-
-3. 它无法替代密钥治理
-
-    API key 的来源限制、API 限制、服务账号最小权限、配额限制，仍然是第一道防线。
-
-实践建议：预算金额**不要等于**你能承受的最大损失，应当**低于**那个数字，给账单延迟留缓冲。
-
-## 必要确认
-
-根据 GCP 官方文档，“You can't disable billing on a project that's locked to a billing account”。请到 `Billing` 中查看你的项目是否被锁定到了结算账号：
-
-操作路径：左上角三条横线  (或直接在顶部搜索框中搜索 `billing`)  --> `Billing` --> `Account Management` --> 点击你的项目右侧 `Actions` 下方的三个圆点，出现的菜单中，如果 `Lock billing` 不是灰色，表示你的项目未被锁定，反之则是已被锁定，你要先解除锁定 (请自行搜索解除锁定的方法。你需要 `Billing Account Administrator` 权限才可以，某些情况下，还需要 `Organization Administrator` 权限，这里不展开了)
-
-![billing_unlocking](/snapshots/billing_unlocking.png)
-
-## 第 1 步：启用必要 API
-
-在目标项目里打开 Cloud Shell ( GCP 控制台页面右上角命令行图标)
-
-![cloud_shell](/snapshots/cloud_shell.png)
-
-在 Cloud Shell 中执行 (如无特别说明，本文档中所有命令都请在 Cloud Shell 中执行)：
-
-```bash
-gcloud services enable billingbudgets.googleapis.com \
-    pubsub.googleapis.com \
-    cloudfunctions.googleapis.com \
-    cloudbuild.googleapis.com \
-    run.googleapis.com \
-    cloudbilling.googleapis.com
-```
-
-## 第 2 步：创建 Pub/Sub 主题
-
-建议一个预算对应一个独立 Pub/Sub topic，减少误触发概率。
-
-```bash
-gcloud pubsub topics create billing-alerts
-```
-
-## 第 3 步：准备代码目录
-
-- 在 Cloud Shell 里手工部署：
-
-    ```bash
-    mkdir billing-killer && cd billing-killer
-    ```
-
-- 创建`requirements.txt`文件：
-
-    ```bash
-    nano requirements.txt
-    ```
-    将本仓库中的`requirements.txt`中的内容完整 copy-paste 进去，然后按 `Ctrl+O` 保存，`Enter` 确认，`Ctrl+X` 退出
-
-## 第 4 步：确认 `main.py`
-
-- 创建`main.py`文件：
-    ```bash
-    nano main.py
-    ```
-    将本仓库中的`main.py`中的内容完整copy-paste进去，然后按 `Ctrl+O` 保存，`Enter` 确认，`Ctrl+X` 退出
-
-- 支持以下环境变量 (使用环境变量方法见文档末尾**附录**章节)：
-
-    ### 必填
-
-    1. `TARGET_PROJECT_ID`
-    显式指定要保护的项目 ID 。
-
-    ### `SIMULATE_DEACTIVATION` 建议先打开 `true`、测试完成后关闭 `false`
-
-    2. `SIMULATE_DEACTIVATION`
-    是否只模拟、不真实停用 billing。
-    - `true`：只打日志，不解绑 billing
-    - `false`：达到条件后真实解绑 billing
-
-    ### 可选但推荐
-
-    3. `EXPECTED_BUDGET_NAME`
-        只接受指定预算名称发来的通知。这里的值是 **Cloud Billing Budget 的名称** (见**第5步**)，不是 Pub/Sub topic 名。  
-
-        举例说明：
-
-        1. 预算名称可以叫 `Hard-Stop-Budget`
-
-        2. Pub/Sub topic 名可以叫 `billing-alerts`
-
-        3. 两者是不同层级的对象，不需要同名
-
-        也就是说：
-
-        1. 用 `gcloud pubsub topics create billing-alerts` 创建的是消息主题
-
-        2. 在 Billing -> Budgets & alerts 页面里创建预算时，填写的名称才是 `EXPECTED_BUDGET_NAME`
-
-        3. 然后再把这个预算 `EXPECTED_BUDGET_NAME`连接到 `billing-alerts` 这个 topic
-
-## 第 5 步：创建预算提醒
-
-以下在GCP控制台界面中操作：
-
-操作路径：左上角三条横线 (或直接在顶部搜索框中搜索 `billing`) --> `Billing` --> `Budgets & alerts` --> `Create budget`
-
-1. `Name` 输入框填入 budget name，**注意**，这里的名字将会在**第7步**实际部署时用到，部署时务必与这里填写的名字保持完全一致 (大小写，连字符), 例如: `Hard-Stop-Budget`;
-
-2. `Time range` 视自己需要选择即可，一般选择 `Monthly`;
-
-3. `Projects` 选择你需要保护的 Project;
-
-4. `Services` 默认全选，不用改动;
-
-5. `Savings` **注意**：如果你有 credit 的话，建议不要勾选 `Other Savings` 中的 `Free tier credits` 和 `Promotional credits`。这里的逻辑是这样的：勾选的话，设置的金额将会是用量金额减去 credits，如果你只是想监控每月用量不要超过 credits 额度以免用真金白银支付实际费用，那么你勾选之后，在减掉你账户中的 credits 之后达到你的设定值才会触发停机操作。
-
-    举例说明：
-
-    假设你设定的报警/停机阈值为 $100/Month, 你的账户中有 $300 的 credits，当月你的用量产生了 $101：
-
-    - 勾选 `Free tier credits` 和 `Promotional credits`：
-
-        $300 credits 全部用光，然后又产生了 $100 用量，此时触发报警并停机，你要为此支付 $100 的真金白银；
-
-    - 不勾选`Free tier credits` 和 `Promotional credits`：
-
-        达到了 $100 的报警阈值，此时触发报警并停机，这 $100 是在你的 credits 额度内，只扣减的你的 credits，你不用花费 $100 的真金白银。
-
-6. `Amount` 设定的阈值，根据你的实际需要填写。建议**小于你可负担的最大损失**;
-
-7. `Actions` 勾选 `Connect a Pub/Sub topic to this budget`，在下拉菜单中选择**第2步**中创建的 Pub/Sub topic: `billing-alerts`;
-
-8. 最后点击 `Finish` 即可.
-
-## 第 6 步：给当前使用的默认服务账号授权
-
-授权之前，到 GCP 控制台主页获取 `Project number`:
-
-![Project number](/snapshots/project_number.png)
-
-**注意**：请将下面的`XXXXXXXXXXX`替换为你的`project number`，`YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`。
-
-### 第一步：先给当前使用的默认服务账号授权`cloudbuild.builds.builder`权限
-
-```bash
-gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
- --member=serviceAccount:XXXXXXXXXXX-compute@developer.gserviceaccount.com \
- --role=roles/cloudbuild.builds.builder 
- ```
-
-### 第二步：赋予 Pub/Sub 服务账号“创建令牌”的权限
-
-Pub/Sub 需要生成一个身份令牌（Token）来证明自己。运行以下命令 (**请将 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`**)：
-
-```bash
-gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
-    --member="serviceAccount:service-XXXXXXXXXXX@gcp-sa-pubsub.iam.gserviceaccount.com" \
-    --role="roles/iam.serviceAccountTokenCreator"
-```
-
-### 第三步：在GCP控制台授予 `Billing Account Administrator` 权限给你的服务账号 `XXXXXXXXXXX-compute@developer.gserviceaccount.com`
-
-操作路径：左上角三条横线  (或直接在顶部搜索框中搜索 `billing`)  --> `Billing` --> `Account Management` --> 右侧边栏 `Add principal` --> `New pricipals` 输入框中输入你的服务账号 `XXXXXXXXXXX-compute@developer.gserviceaccount.com` --> `Select a role` 选择 `Billing Account Administrator` --> `Save`
-
-![billing_management](/snapshots/billing_management.png)
-
-## 第 7 步：部署到Cloud Run functions
-
-**注意**: 请将下面的 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`：
-
-![project_id](/snapshots/project_number.png)
-
-第一次部署时，先不要真实停用 billing，建议先用 `SIMULATE_DEACTIVATION=true` 部署，验证消息链路、权限、日志都正常，再切到真实模式。
-
-部署“模拟验证”命令：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --runtime python312 \
-    --region us-central1 \
-    --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
-```
-
-说明：
-
-1. `TARGET_PROJECT_ID`
-    
-    换成你要保护的真实项目 ID。
-
-2. `EXPECTED_BUDGET_NAME`
-    
-    换成你在**第5步** Billing Budget 页面设置的预算名称，保证完全一致，**不是 Pub/Sub topic 名**。
-
-3. `SIMULATE_DEACTIVATION=true`
-    
-    可以验证通知链路和代码逻辑。先做演练，确认逻辑正确。
-
-4. 可能会提示API `[eventarc.googleapis.com] not enabled on project [YOUR_PROJECT_ID]`，输入`y`确认即可。
-
-5. 建议显式开启 `--retry`
-    
-    当前 `main.py` 在关键失败时会抛错，开启重试后，平台才有机会对临时性失败再次投递事件。
-
-建议：
-
-1. 一个预算只保护一个项目
-
-2. 一个预算只连一个专用 topic
-
-## 第 8 步：赋予云函数触发器“调用 Cloud Run”的权限
-
-默认的触发器使用的是计算引擎服务账号，需要让它有资格调用你的 billing-killer。运行以下命令：
-
-```bash
-gcloud run services add-iam-policy-binding billing-killer \
-    --region=us-central1 \
-    --member="serviceAccount:XXXXXXXXXXX-compute@developer.gserviceaccount.com" \
-    --role="roles/run.invoker"
-```
-
-
-## 第 9 步：模拟验证模式
-
-先验证“通知能到函数、函数能识别、日志能写出”，不要一上来就真实断电。
-
-推荐验证顺序：
-
-1. 保持 `SIMULATE_DEACTIVATION=true`
-
-2. 进入 `Pub/Sub` 模拟达到用量阈值，发送测试消息：
-
-    操作路径：左上角三条横线  (或直接在顶部搜索框中搜索 `Pub/Sub`)  --> `Pub/Sub` --> `Topics` --> 点击 `Topic ID` (本例中为 `billing-alerts` ) --> `Messages` --> 点击 Step 1 中的 `Publish Message`
-
-    ![pub/sub](/snapshots/pub_sub.png)
-
-    在 `Message Body` 中 copy-paste 下面这段代码，点击 `Publish`。
-
-    **注意**：请将下面的 `YOUR_BUDGET_AMOUNT` 替换为你在**第5步**中创建的 `Budget alerts` 中的提醒阈值，例如 `100`，将 `YOUR_COST_AMOUNT` 替换为稍大于提醒阈值的值，此例中为 `100.5`:
-
-    ```json
-    {
-    "budgetDisplayName": "Hard-Stop-Budget",
-    "costAmount": YOUR_COST_AMOUNT,
-    "costIntervalStart": "2026-03-01T00:00:00Z",
-    "budgetAmount": YOUR_BUDGET_AMOUNT,
-    "budgetAmountType": "SPECIFIED_AMOUNT",
-    "currencyCode": "USD"
-    }
-    ```
-
-    ![simulation_message](/snapshots/simulation_message.png)
-
-3. 到 `Cloud Run` 中的日志里检查是否出现类似以下日志：
-
-    操作路径：左上角三条横线  (或直接在顶部搜索框中搜索 `Cloud Run`) --> `Cloud Run` --> 点击 `billing-killer` --> `Logs`
-
-   - 收到预算通知
-   - 识别到预算已超限
-   - 进入 shutdown flow
-   - 因为 simulation mode，只记录“模拟停用”
-
-    如下面截图所示：
-
-    ![cloud_run_logs](/snapshots/cloud_run_logs.png)
-
-    如果这些日志都正常，说明：
-
-    1. Budget -> Pub/Sub -> Function 链路正常
-
-    2. 代码能够正确解析通知
-
-    3. 环境变量 `TARGET_PROJECT_ID`, `EXPECTED_BUDGET_NAME` 没配错
-
-## 第 10 步：切换到真实停用模式
-
-验证通过后，把环境变量改成真实模式，直接运行下面的命令即可，无须删除之前部署的模拟验证版本，将会自动覆盖：
-
- **请将下面的 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`**
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --runtime python312 \
-    --region us-central1 \
-    --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=false,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
-```
-
-到这一步后，一旦预算通知到达且 `costAmount >= budgetAmount`，函数会尝试解除目标项目的 billing 绑定。
-
-## 第 11 步：建议的上线后检查项
-
-上线后建议额外确认以下内容：
-
-1. 该函数是否真的部署在你预期的项目中
-
-2. `TARGET_PROJECT_ID` 是否就是要保护的项目
-
-3. `EXPECTED_BUDGET_NAME` 是否和预算页面完全一致
-
-4. 函数日志里没有持续出现权限错误
-
-6. 使用一个全新的小项目做一次真实验证，`budget_amount` 填写 $1，至少做一次真实解绑演练，或者明确接受未实弹验证的风险
-
-## 真实停用触发后的预期现象
-
-如果成功，通常会出现这些结果：
-
-1. 目标项目与 billing account 解绑
-
-2. 项目内付费资源开始停机
-
-3. 同项目里的这个函数本身也会受影响
-
-4. 项目恢复需要你手工重新绑定 billing，并按需重启服务
-
-## 失败时最常见的原因
-
-如果将来没有按预期停用，优先排查这几项：
-
-1. `SIMULATE_DEACTIVATION` 还保持在 `true`
-
-2. service account 没有足够权限
-
-3. 项目被 lock 到 billing account
-
-4. `EXPECTED_BUDGET_NAME` 与实际预算名不一致
-
-5. 预算通知尚未到达
-
-6. 预算或 Pub/Sub 配置连错项目 / 连错 topic
-
-7. 函数没有开启重试 ( `--retry` )，导致一次临时失败后事件未再次处理
-
-## 建议的最终配置
-
-如果你现在是单项目、单预算、单 billing account 的简单场景，建议最终采用下面这组策略：
-
-1. 一个项目一个预算
-
-2. 一个预算一个专用 Pub/Sub topic
-
-3. 一个函数只保护一个项目
-
-4. 上线前先用 `SIMULATE_DEACTIVATION=true` 演练
-
-5. 演练通过后再改成 `false`
-
-## 最后提醒
-
-这套方案是极其有效的**“终极保险丝”**和**“事后自动止损机制”**，但**永远不要把它当成你安全防护的唯一防线**。  
-
-因为 GCP 的账单计算和预算通知天然存在一定的时间延迟，从超支发生到拔掉网线，可能会有数分钟到数小时的窗口期。
-
-为了真正把风险压到最低，你应该将本项目与以下**“前置防线”**结合使用：
-
-1. **设置大模型 API 的配额（Quotas）上限（应对 AI Agent 暴走的最优解）**：
-   在 GCP 的 `Quotas` 页面，强烈建议为 Gemini 等大模型 API 设置 **每分钟请求数 (RPM)** 和 **每天 Token 数 (TPD)** 的硬性配额上限。这样就算 OpenClaw 等 Agent 失控陷入死循环，也会被 API 网关层直接拦截，无法在短时间内刷出天价账单。
-
-2. **为 API Key 设置来源限制**：
-   限制 Key 只能从特定的 IP 地址、特定的域名，或者特定的 iOS/Android 应用包名中发起调用。
-
-3. **为 API Key 设置调用范围限制**：
-   限制这个 Key 只能调用某几个特定的 API（比如只允许调用 Gemini API，坚决不允许它调用 Compute Engine 等高收费接口）。
-
-4. **践行最小权限原则 (PoLP)**：
-   服务账号（Service Account）只给赋予完成当前任务所需的最少权限，不要为了省事给 `Owner` 或 `Editor`。
-
-5. **隔离开发与生产环境**：
-   把测试、实验性 AI Agent、生产环境拆分到不同的 GCP 项目中。为高风险的实验项目设置极低的预算，并绑定本项目的“拔网线”程序。
-
-最后，给你的终极建议是：**设定的预算金额，应当低于你真正能承受的最大损失，为账单延迟留出充足的缓冲空间。**
-
-## 附录：如何查看 / 设置 / 修改环境变量
-
-下面这些命令都以函数名 `billing-killer`、区域 `us-central1` 为例 (前面的部署命令中已经使用了这些参数，如果你是 copy paste，则可以安全忽略)。  
-如果你的函数名或区域不同，请替换对应值。
-
-### 查看当前环境变量
-
-```bash
-gcloud functions describe billing-killer \
-    --gen2 \
-    --region us-central1
-```
-
-在返回结果里查看 `serviceConfig.environmentVariables`。
-
-### 第一次部署时设置环境变量
-
-如果函数还没部署，直接在 `gcloud functions deploy` 时一起带上 (**请将下面的 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`**)：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --runtime python312 \
-    --region us-central1 \
-    --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
-```
-
-说明：
-
-1. `--set-env-vars` 会在这次部署时写入整组环境变量。
-2. 如果你后面再次用 `deploy` 并继续传 `--set-env-vars`，建议把你需要保留的变量一次性都带上，避免自己记混。
-
-### 修改某个环境变量
-
-如果函数已经存在，想只改其中一个或几个值，推荐用：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --update-env-vars SIMULATE_DEACTIVATION=false
-```
-
-例如，把预算名称改掉：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --update-env-vars EXPECTED_BUDGET_NAME=My-New-Budget
-```
-
-例如，同时改多个变量 (**请将下面的 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`**)：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --update-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=false,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
-```
-
-### 删除某个环境变量
-
-如果你想取消预算名校验，可以删除 `EXPECTED_BUDGET_NAME`：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --remove-env-vars EXPECTED_BUDGET_NAME
-```
-
-### 清空并重设整组环境变量
-
-如果你担心历史环境变量残留，最稳妥的方法是先清空，再重新设置：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --clear-env-vars
-```
-
-然后重新部署并带上完整变量集合 (**请将下面的 `YOUR_PROJECT_ID` 替换为你自己项目的 `Project ID`**)：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --runtime python312 \
-    --region us-central1 \
-    --retry \
-    --trigger-topic billing-alerts \
-    --entry-point stop_billing \
-    --set-env-vars TARGET_PROJECT_ID=YOUR_PROJECT_ID,SIMULATE_DEACTIVATION=false,EXPECTED_BUDGET_NAME=Hard-Stop-Budget
-```
-
-### 推荐的两个常用切换命令
-
-切到模拟模式：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --update-env-vars SIMULATE_DEACTIVATION=true
-```
-
-切到真实停用模式：
-
-```bash
-gcloud functions deploy billing-killer \
-    --gen2 \
-    --region us-central1 \
-    --update-env-vars SIMULATE_DEACTIVATION=false
-```
-### 推荐做法
-
-1. 第一次部署时，用 `--set-env-vars` 一次性写全。
-2. 日常改单个值时，用 `--update-env-vars`。
-3. 取消某个可选变量时，用 `--remove-env-vars`。
-4. 如果你怀疑环境变量已经混乱，用 `--clear-env-vars` 后再完整重设。
+[GPL-3.0](LICENSE.md)

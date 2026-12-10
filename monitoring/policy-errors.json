@@ -1,0 +1,22 @@
+{
+  "displayName": "Billing Hardstop: function errors",
+  "severity": "ERROR",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "ERROR log from billing-killer",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"billing-killer\" AND severity=\"ERROR\""
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": { "period": "3600s" },
+    "autoClose": "86400s"
+  },
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "GCP Billing Hardstop: the function is failing",
+    "content": "billing-killer logged an error. Common causes: missing permissions (look for the \"Permission check.\" entry with can_unlink=false), billing disabled on the project that hosts the function, or a malformed test message. While it keeps failing, the project is NOT protected."
+  }
+}
