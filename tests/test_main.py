@@ -1,4 +1,7 @@
-"""Unit tests for main.py. No GCP credentials or network needed."""
+"""Unit tests for main.py and scripts/deploy.sh (dry run and a fake gcloud).
+
+No GCP credentials or network needed.
+"""
 
 from __future__ import annotations
 
@@ -125,7 +128,7 @@ def test_reaching_budget_unlinks(billing, capsys):
 
 
 def test_amounts_compared_as_decimals(billing):
-    # 0.1 + 0.2 style float issues must not matter.
+    # "0.30" and "0.3" are equal as Decimals, whatever their spelling.
     main.stop_billing(event(notification("0.30", budget="0.3")))
     assert billing.updates == [(PROJECT, "")]
 
@@ -560,6 +563,9 @@ def test_deploy_rejects_bad_settings(settings):
     assert "gcloud" not in result.stdout
 
 
+# --- Billing-account mode: simulation and exclusions ----------------------------
+
+
 def test_account_mode_simulation_without_list_permission(account, monkeypatch, capsys):
     monkeypatch.setenv("SIMULATE_DEACTIVATION", "true")
     account.list_error = exceptions.PermissionDenied("no list")
@@ -620,7 +626,7 @@ def test_simulation_uses_notification_account_when_billing_info_unreadable(
     assert check["billing_account_name"] == ACCOUNT and check["can_unlink"] is True
 
 
-# --- Review fixes: non-API errors, live unmatched exclusions, log compatibility ----
+# --- Error handling, live unmatched exclusions, stable log messages -------------
 
 
 def test_account_mode_non_api_error_still_attempts_every_project(account, monkeypatch, capsys):
@@ -741,7 +747,8 @@ def test_deploy_refuses_to_overwrite_an_existing_function(tmp_path):
     assert result.returncode != 0
     assert "FORCE=1" in result.stderr and "keep-me" in result.stderr
     assert "functions deploy" not in calls
-    assert "add-iam-policy-binding" not in calls  # stops before changing anything
+    # Stops before granting any role (the APIs are already enabled by then).
+    assert "add-iam-policy-binding" not in calls
 
 
 def test_deploy_overwrites_with_force(tmp_path):

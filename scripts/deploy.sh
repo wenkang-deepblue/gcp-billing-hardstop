@@ -8,16 +8,19 @@
 # FORCE=1, because that replaces all of its environment variables and puts it
 # back into simulation mode. Budgets (step 5) and alerts (step 9) stay
 # manual, and so does the extra Pub/Sub grant in step 4 for projects that
-# enabled Pub/Sub before April 8, 2021.
+# enabled Pub/Sub on or before April 8, 2021.
 #
-# Run from Cloud Shell or any machine with gcloud, in the repository root:
+# Run from Cloud Shell or any machine with gcloud. Any directory works: the
+# script changes to the repository root itself.
 #
 #   PROJECT_ID=my-project BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX \
 #   EXPECTED_BUDGET_ID=my-budget-id scripts/deploy.sh
 #
 # Settings (environment variables):
 #   PROJECT_ID            required  Project that hosts the function.
-#   BILLING_ACCOUNT_ID    required  Billing account to grant the unlink role on.
+#   BILLING_ACCOUNT_ID    required  Billing account to protect. The service account gets
+#                                   roles/billing.admin on it; in billing-account mode it
+#                                   also becomes ALLOWED_BILLING_ACCOUNTS.
 #   PROTECT_SCOPE         project   "project" or "billing_account".
 #   TARGET_PROJECT_ID     PROJECT_ID  Project mode: the project to protect.
 #   EXCLUDED_PROJECTS               Billing-account mode: projects to keep linked.
@@ -28,7 +31,9 @@
 #   SA_NAME               billing-killer
 #   FORCE                 0         1: redeploy an existing function. Its environment
 #                                   variables are replaced and simulation is turned on.
-#   DRY_RUN               0         1: print the commands without running them.
+#   DRY_RUN               0         1: print the commands without running them. Assumes
+#                                   nothing exists yet, and skips the existing-function
+#                                   and host-account checks.
 
 set -euo pipefail
 
@@ -159,9 +164,10 @@ run_retry gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
 run gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
   --role=roles/cloudbuild.builds.builder --condition=None
-# Read-only access, so the function can read billing status
-# (resourcemanager.projects.get): the "already disabled" check in project
-# mode and the host-project check in billing-account mode need it.
+# roles/browser (read-only) lets the function read a project's billing status
+# (resourcemanager.projects.get). Project mode needs it on the target project
+# for the "already disabled" check; billing-account mode needs it on the host
+# project for the host-project check. The host project always gets it.
 BROWSER_PROJECTS="$PROJECT_ID"
 if [ "$PROTECT_SCOPE" = "project" ] && [ "$TARGET_PROJECT_ID" != "$PROJECT_ID" ]; then
   BROWSER_PROJECTS="$PROJECT_ID $TARGET_PROJECT_ID"
@@ -173,8 +179,9 @@ done
 
 if [ "$PROTECT_SCOPE" = "billing_account" ] && [ "$DRY_RUN" != "1" ]; then
   HOST_ACCOUNT="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingAccountName)' || true)"
+  # Normalize like BILLING_ACCOUNT_ID above, so the two compare equal.
   HOST_ACCOUNT="$(printf '%s' "${HOST_ACCOUNT#billingAccounts/}" | tr '[:lower:]' '[:upper:]')"
-  if [ "$HOST_ACCOUNT" = "$(printf '%s' "$BILLING_ACCOUNT_ID" | tr '[:lower:]' '[:upper:]')" ]; then
+  if [ "$HOST_ACCOUNT" = "$BILLING_ACCOUNT_ID" ]; then
     warn "$PROJECT_ID is billed to the account it protects. It will never be unlinked, and if"
     warn "that account is disabled the function stops too. Prefer a host project on another account."
   fi

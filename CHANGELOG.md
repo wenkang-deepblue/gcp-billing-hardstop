@@ -26,6 +26,12 @@ Backward compatible: without `PROTECT_SCOPE`, the function behaves exactly like 
 - `LOG_FAILED` includes `billing_account_id`.
 - `scripts/deploy.sh` stops instead of redeploying an existing function, unless `FORCE=1`, and shows the environment variables that would be replaced. It also stops when it can't tell whether a resource exists (for example missing permissions), instead of treating that as "not found", and accepts `BILLING_ACCOUNT_ID` with a `billingAccounts/` prefix or in lowercase.
 
+### Internal (code simplification, no behavior change)
+- `main.py`: simulation and live billing-account mode now share `_plan_account_shutdown`, which works out the projects to unlink, the projects kept and the unmatched exclusions. Both paths used to compute the three lists separately. `_check_host` combines its two early returns into one condition.
+- `scripts/deploy.sh`: the host-account check no longer converts `BILLING_ACCOUNT_ID` to uppercase a second time; the ID is already normalized at the top of the script.
+- Comments and docstrings now match the code: every outcome of `_check_account`, the ERROR level of the host-project check, notifications that are ignored at WARNING, and what a failed permission check returns. The `scripts/deploy.sh` header names the role it grants (`roles/billing.admin`) and what `DRY_RUN=1` skips. `.gcloudignore` points out that `#!include:.gitignore` is a directive, not a comment.
+- `scripts/check_private_ids.py` no longer suggests installing itself as the pre-commit hook, which conflicted with `scripts/check.sh`.
+
 ### Verified on a real project
 - Project mode, live: a project was unlinked with only Billing Account Administrator on the billing account.
 - Billing-account mode, simulation: the permission check, `would_unlink`, `kept_projects`, `unmatched_excluded`, the host-project ERROR and the allow-list all behaved as documented.

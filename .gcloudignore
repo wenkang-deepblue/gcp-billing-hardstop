@@ -1,6 +1,7 @@
 # Files that are not uploaded with the function. Only main.py and
-# requirements.txt are needed at runtime; keep .private-denylist and .venv
-# on your machine.
+# requirements.txt are needed at runtime. The next line is a gcloud directive,
+# not a comment: it applies .gitignore too, which keeps .private-denylist and
+# .venv on your machine.
 #!include:.gitignore
 .git/
 .gitignore

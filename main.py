@@ -39,6 +39,8 @@ billing is still enabled before unlinking.
 
 * Malformed notifications and invalid configuration are logged at ERROR and
   acknowledged, because retrying them can never succeed.
+* Notifications for another budget or billing account are logged at WARNING
+  and acknowledged.
 * Everything else that fails (API errors, missing permissions) raises, so
   that the Pub/Sub trigger (deployed with --retry) redelivers the event. In
   billing-account mode every project is attempted before the error is raised;
@@ -94,7 +96,7 @@ METADATA_PROJECT_URL = "http://metadata.google.internal/computeMetadata/v1/proje
 
 
 class IgnoreEvent(Exception):
-    """The notification belongs to another budget: acknowledge and ignore it."""
+    """The notification is for another budget or billing account: acknowledge and ignore it."""
 
 
 class MalformedEvent(Exception):
@@ -126,7 +128,7 @@ def _env_list(name: str) -> set[str]:
 
 
 def _simulation_enabled() -> bool:
-    """Only an explicit "false" turns simulation off.
+    """Only an explicit false value ("false", "0", "no", "off") turns simulation off.
 
     A typo such as SIMULATE_DEACTIVATION=ture must never switch to real
     unlinking, so unrecognized values keep simulation on and log a warning.
@@ -220,7 +222,11 @@ def _to_decimal(payload: dict[str, Any], field_name: str) -> Decimal:
 
 
 def _check_scope(payload: dict[str, Any], attributes: dict[str, str]) -> None:
-    """Raise IgnoreEvent when the notification comes from a budget we don't own."""
+    """Raise IgnoreEvent unless the notification matches the expected budget.
+
+    The expected budget is EXPECTED_BUDGET_ID and EXPECTED_BUDGET_NAME; this
+    has nothing to do with PROTECT_SCOPE.
+    """
     expected_ids = _env_list("EXPECTED_BUDGET_ID")
     if expected_ids and attributes.get("budgetId") not in expected_ids:
         _log(
@@ -243,10 +249,12 @@ def _check_scope(payload: dict[str, Any], attributes: dict[str, str]) -> None:
 
 
 def _check_account(attributes: dict[str, str], scope: str) -> str | None:
-    """Return the notification's billing account ID, checked against the allow-list.
+    """Return the notification's normalized billing account ID, checked against the allow-list.
 
-    Raises ConfigError when billing-account mode has no allow-list, and
-    IgnoreEvent when the account is not on the list.
+    Returns None when the notification has no "billingAccountId" attribute and
+    no allow-list is set. Raises ConfigError when billing-account mode has no
+    allow-list, MalformedEvent when an allow-list is set but the attribute is
+    missing, and IgnoreEvent when the account is not on the list.
     """
     allowed = {_normalize_account_id(value) for value in _env_list("ALLOWED_BILLING_ACCOUNTS")}
     if scope == SCOPE_BILLING_ACCOUNT and not allowed:
@@ -274,7 +282,7 @@ def _billing_info(project_name: str) -> billing_v1.ProjectBillingInfo | None:
     """Current billing info, or None if it can't be read (treated as enabled)."""
     try:
         return _billing_client().get_project_billing_info(name=project_name)
-    except Exception as exc:  # RetryError and auth errors are not GoogleAPICallError
+    except Exception as exc:  # broad on purpose: RetryError and auth errors are not GoogleAPICallError
         _log(
             "Unable to read billing status. Assuming billing is enabled.",
             "WARNING",
@@ -298,10 +306,13 @@ def _granted_on_project(resource: str, permissions: list[str]) -> list[str]:
 
 
 def _granted(check, resource: str, permissions: list[str]) -> set[str]:
-    """The subset of permissions the runtime service account holds on resource."""
+    """The subset of permissions the runtime service account holds on resource.
+
+    A failed check is logged at WARNING and counts as no permissions granted.
+    """
     try:
         return set(check(resource, permissions))
-    except Exception as exc:  # RetryError and auth errors are not GoogleAPICallError
+    except Exception as exc:  # broad on purpose: RetryError and auth errors are not GoogleAPICallError
         _log(
             "Permission check failed.",
             "WARNING",
@@ -314,7 +325,7 @@ def _granted(check, resource: str, permissions: list[str]) -> set[str]:
 
 
 def check_permissions(project_name: str, billing_account_name: str) -> bool:
-    """Project mode: log whether the service account could really unlink the project."""
+    """Project mode: log and return whether the service account could really unlink the project."""
     account_ok = bool(billing_account_name) and BILLING_ACCOUNT_PERMISSION in _granted(
         _granted_on_billing_account, billing_account_name, [BILLING_ACCOUNT_PERMISSION]
     )
@@ -365,12 +376,13 @@ def _unlink(project_name: str) -> None:
 
 
 def _check_host(host_project: str, billing_account_name: str, excluded: set[str]) -> None:
-    """Warn when the function's own project is billed to the account it protects.
+    """Log an ERROR when the function's own project is billed to the account it protects.
 
     That project is never unlinked (the function would cut off its own
     billing). Its costs are therefore unprotected, and if the account is ever
     disabled, the function stops working too. Listing the project in
     EXCLUDED_PROJECTS acknowledges this and lowers the log to WARNING.
+    Never raises: a failed read is logged at WARNING and skipped.
     """
     try:
         info = _billing_client().get_project_billing_info(name=f"projects/{host_project}")
@@ -383,9 +395,7 @@ def _check_host(host_project: str, billing_account_name: str, excluded: set[str]
             error=str(exc),
         )
         return
-    if not info.billing_enabled:
-        return
-    if info.billing_account_name != billing_account_name:
+    if not info.billing_enabled or info.billing_account_name != billing_account_name:
         return
     _log(
         LOG_HOST_ON_ACCOUNT,
@@ -406,6 +416,23 @@ def _excluded_projects() -> set[str]:
     return {p.removeprefix("projects/").lower() for p in _env_list("EXCLUDED_PROJECTS")}
 
 
+def _plan_account_shutdown(
+    billing_account_name: str, host_project: str
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (targets, kept, unmatched_excluded) for billing-account mode.
+
+    targets are the linked projects to unlink; kept are the linked projects
+    that stay (the host project and EXCLUDED_PROJECTS); unmatched_excluded are
+    EXCLUDED_PROJECTS entries that match no linked project, usually typos.
+    """
+    excluded = _excluded_projects()
+    linked = _linked_projects(billing_account_name)
+    targets = [p for p in linked if p != host_project and p not in excluded]
+    kept = [p for p in linked if p not in targets]
+    unmatched = sorted(excluded - set(linked))
+    return targets, kept, unmatched
+
+
 def _simulate_billing_account(billing_account_name: str, host_project: str) -> None:
     """Log what billing-account mode would do, starting with the permission check."""
     can_list, can_unlink = check_account_permissions(billing_account_name)
@@ -419,17 +446,14 @@ def _simulate_billing_account(billing_account_name: str, host_project: str) -> N
         )
         return
 
-    excluded = _excluded_projects()
-    linked = _linked_projects(billing_account_name)
-    targets = [p for p in linked if p != host_project and p not in excluded]
+    targets, kept, unmatched = _plan_account_shutdown(billing_account_name, host_project)
     _log(
         LOG_SIMULATED,
         "CRITICAL",
         billing_account_name=billing_account_name,
         would_unlink=targets,
-        kept_projects=[p for p in linked if p not in targets],
-        # Entries that match no linked project are usually typos.
-        unmatched_excluded=sorted(excluded - set(linked)),
+        kept_projects=kept,
+        unmatched_excluded=unmatched,
         can_unlink=can_unlink,
     )
 
@@ -439,12 +463,7 @@ def _stop_billing_account(billing_account_name: str, host_project: str, simulate
         _simulate_billing_account(billing_account_name, host_project)
         return
 
-    excluded = _excluded_projects()
-    linked = _linked_projects(billing_account_name)
-    targets = [p for p in linked if p != host_project and p not in excluded]
-    kept = [p for p in linked if p not in targets]
-    unmatched = sorted(excluded - set(linked))
-
+    targets, kept, unmatched = _plan_account_shutdown(billing_account_name, host_project)
     if not targets:
         _log(
             LOG_NOTHING_TO_UNLINK,

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fail if the repository contains real GCP identifiers.
 
-Checks every tracked or not-yet-ignored text file for:
+Checks every text file that is tracked, or untracked and not ignored (except
+this script and .private-denylist), for:
 
 * billing account IDs (XXXXXX-XXXXXX-XXXXXX in hex, any case), except the
   all-zero placeholder (all-X placeholders are not hex, so they pass);
@@ -17,7 +18,8 @@ Images are not scanned: review screenshots by eye before committing them.
 
 Usage:
     python scripts/check_private_ids.py            # scan the repository
-    ln -s ../../scripts/check_private_ids.py .git/hooks/pre-commit
+
+Usually run through scripts/check.sh, which can be installed as the pre-commit hook.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ def main() -> int:
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            continue  # binary file
+            continue  # not UTF-8 text (such as a binary file)
         for number, line in enumerate(text.splitlines(), start=1):
             for label, pattern in PATTERNS.items():
                 if pattern.search(line):
