@@ -61,7 +61,6 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import functions_framework
-from google.api_core import exceptions
 from google.cloud import billing_v1, resourcemanager_v3
 
 # Stable log messages (see module docstring).
@@ -71,7 +70,8 @@ LOG_THRESHOLD_REACHED = "Budget threshold reached. Starting billing shutdown flo
 LOG_ALREADY_DISABLED = "Billing is already disabled. Nothing to do."
 LOG_SIMULATED = "Simulation mode enabled. Billing disable skipped."
 LOG_DISABLED = "Billing disabled successfully."
-LOG_IGNORED = "Ignoring budget notification for a different budget or billing account."
+LOG_IGNORED = "Ignoring budget notification for a different budget."
+LOG_IGNORED_ACCOUNT = "Ignoring budget notification from a billing account that is not allowed."
 LOG_MALFORMED = "Malformed budget notification. Acknowledged without retry."
 LOG_CONFIG_ERROR = "Invalid configuration. Acknowledged without retry."
 LOG_FAILED = "stop_billing failed. Raising so the event is retried."
@@ -261,7 +261,7 @@ def _check_account(attributes: dict[str, str], scope: str) -> str | None:
     account_id = _normalize_account_id(raw_account_id)
     if allowed and account_id not in allowed:
         _log(
-            LOG_IGNORED,
+            LOG_IGNORED_ACCOUNT,
             "WARNING",
             allowed_billing_accounts=sorted(allowed),
             actual_billing_account=account_id,
@@ -274,7 +274,7 @@ def _billing_info(project_name: str) -> billing_v1.ProjectBillingInfo | None:
     """Current billing info, or None if it can't be read (treated as enabled)."""
     try:
         return _billing_client().get_project_billing_info(name=project_name)
-    except exceptions.GoogleAPICallError as exc:
+    except Exception as exc:  # RetryError and auth errors are not GoogleAPICallError
         _log(
             "Unable to read billing status. Assuming billing is enabled.",
             "WARNING",
@@ -301,7 +301,7 @@ def _granted(check, resource: str, permissions: list[str]) -> set[str]:
     """The subset of permissions the runtime service account holds on resource."""
     try:
         return set(check(resource, permissions))
-    except exceptions.GoogleAPICallError as exc:
+    except Exception as exc:  # RetryError and auth errors are not GoogleAPICallError
         _log(
             "Permission check failed.",
             "WARNING",
@@ -374,7 +374,7 @@ def _check_host(host_project: str, billing_account_name: str, excluded: set[str]
     """
     try:
         info = _billing_client().get_project_billing_info(name=f"projects/{host_project}")
-    except exceptions.GoogleAPICallError as exc:
+    except Exception as exc:  # advisory only: never block the shutdown
         _log(
             "Unable to check the billing account of the function's own project.",
             "WARNING",
@@ -443,16 +443,23 @@ def _stop_billing_account(billing_account_name: str, host_project: str, simulate
     linked = _linked_projects(billing_account_name)
     targets = [p for p in linked if p != host_project and p not in excluded]
     kept = [p for p in linked if p not in targets]
+    unmatched = sorted(excluded - set(linked))
 
     if not targets:
-        _log(LOG_NOTHING_TO_UNLINK, billing_account_name=billing_account_name, kept_projects=kept)
+        _log(
+            LOG_NOTHING_TO_UNLINK,
+            "WARNING" if unmatched else "INFO",
+            billing_account_name=billing_account_name,
+            kept_projects=kept,
+            unmatched_excluded=unmatched,
+        )
         return
 
     failed = {}
     for project_id in targets:
         try:
             _unlink(f"projects/{project_id}")
-        except exceptions.GoogleAPICallError as exc:
+        except Exception as exc:  # e.g. RetryError: keep going with the other projects
             failed[project_id] = f"{type(exc).__name__}: {exc}"
             _log(
                 LOG_UNLINK_FAILED,
@@ -469,6 +476,7 @@ def _stop_billing_account(billing_account_name: str, host_project: str, simulate
         unlinked=[p for p in targets if p not in failed],
         failed=sorted(failed),
         kept_projects=kept,
+        unmatched_excluded=unmatched,
     )
     if failed:
         raise RuntimeError(f"Failed to unlink {len(failed)} of {len(targets)} projects.")
@@ -498,6 +506,7 @@ def _stop_project(project_name: str, account_id: str | None, simulate: bool) -> 
 def stop_billing(cloud_event) -> None:
     simulate = _simulation_enabled()
     project_name = None
+    account_id = None
     try:
         scope = _protect_scope()
         payload, attributes = _decode_event(cloud_event)
@@ -527,10 +536,9 @@ def stop_billing(cloud_event) -> None:
             simulation_mode=simulate,
         )
 
-        if scope == SCOPE_BILLING_ACCOUNT:
-            _check_host(host_project, billing_account_name, _excluded_projects())
-
         if cost < budget:
+            if scope == SCOPE_BILLING_ACCOUNT:
+                _check_host(host_project, billing_account_name, _excluded_projects())
             _log(LOG_BELOW_BUDGET, project_name=project_name, billing_account_id=account_id)
             return
 
@@ -545,7 +553,11 @@ def stop_billing(cloud_event) -> None:
         )
 
         if scope == SCOPE_BILLING_ACCOUNT:
-            _stop_billing_account(billing_account_name, host_project, simulate)
+            try:
+                _stop_billing_account(billing_account_name, host_project, simulate)
+            finally:
+                # Advisory only, so it runs after the shutdown and never raises.
+                _check_host(host_project, billing_account_name, _excluded_projects())
         else:
             _stop_project(project_name, account_id, simulate)
     except IgnoreEvent:
@@ -561,6 +573,7 @@ def stop_billing(cloud_event) -> None:
             LOG_FAILED,
             "ERROR",
             project_name=project_name,
+            billing_account_id=account_id,
             error_type=type(exc).__name__,
             error=str(exc),
         )

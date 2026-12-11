@@ -9,7 +9,7 @@ Backward compatible: without `PROTECT_SCOPE`, the function behaves exactly like 
 - `ALLOWED_BILLING_ACCOUNTS`: act only on notifications from the listed billing accounts. Required in billing-account mode, optional in project mode.
 - Host-project check: in billing-account mode, an ERROR is logged on every notification while the function's own project is billed to the protected account (WARNING if that project is in `EXCLUDED_PROJECTS`).
 - `EXCLUDED_PROJECTS` accepts IDs with or without a `projects/` prefix, in any case.
-- `scripts/deploy.sh`: enables the APIs, creates the topic and service account, grants permissions and deploys in simulation mode. Idempotent; warns before putting a live function back into simulation; `DRY_RUN=1` prints the commands.
+- `scripts/deploy.sh`: enables the APIs, creates the topic and service account, grants permissions and deploys in simulation mode. Idempotent, refuses to overwrite an existing function without `FORCE=1`, and `DRY_RUN=1` prints the commands.
 - Deploy commands now set `--timeout=300s`, so billing-account mode has time to unlink many projects.
 - `.gcloudignore`: deploys upload only `main.py` and `requirements.txt` (never `.venv` or `.private-denylist`).
 - Step 4 and `scripts/deploy.sh` grant the service account the read-only Browser role on the project, so the function can read billing status.
@@ -17,6 +17,14 @@ Backward compatible: without `PROTECT_SCOPE`, the function behaves exactly like 
 
 ### Fixed
 - Simulation in project mode: when the project's billing info can't be read, the permission check now uses the billing account from the notification instead of reporting `can_unlink=False`.
+
+### Changed (after code review)
+- Billing-account mode: any error while unlinking one project, not only API errors (for example `RetryError` after the client's own retries), is recorded and the remaining projects are still attempted.
+- The host-project check never raises and runs after the shutdown, so a flaky or slow read can't delay or block it. Reading billing status and checking permissions also treat any error as "unknown" instead of failing.
+- Live billing-account mode logs `unmatched_excluded` too, at WARNING when nothing was unlinked.
+- `LOG_IGNORED` keeps its 1.1 text. Notifications from a billing account that is not allowed use a new message: `Ignoring budget notification from a billing account that is not allowed.`
+- `LOG_FAILED` includes `billing_account_id`.
+- `scripts/deploy.sh` stops instead of redeploying an existing function, unless `FORCE=1`, and shows the environment variables that would be replaced. It also stops when it can't tell whether a resource exists (for example missing permissions), instead of treating that as "not found", and accepts `BILLING_ACCOUNT_ID` with a `billingAccounts/` prefix or in lowercase.
 
 ### Verified on a real project
 - Project mode, live: a project was unlinked with only Billing Account Administrator on the billing account.

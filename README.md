@@ -107,6 +107,8 @@ EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
 
 Add `DRY_RUN=1` to print the commands without running them. The other settings are listed at the top of the script.
 
+If the function already exists, the script stops and shows its current environment variables. Redeploying replaces **all** of them, for example `EXCLUDED_PROJECTS`, and turns simulation back on. Pass every setting you want to keep and add `FORCE=1`, or change a single variable with `--update-env-vars` (see [Configuration](#configuration-reference)).
+
 ### Step by step
 
 Set these once per Cloud Shell session. Every command below uses them.
@@ -159,12 +161,12 @@ gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
 
 # Read-only access to the project, so the function can read its billing status.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-    --member="serviceAccount:$SA" --role=roles/browser
+    --member="serviceAccount:$SA" --role=roles/browser --condition=None
 
 # Cloud Build builds the function as the default compute service account.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-    --role=roles/cloudbuild.builds.builder
+    --role=roles/cloudbuild.builds.builder --condition=None
 ```
 
 Billing Account Administrator alone is enough to unlink; this was verified on a real project. The Browser role is needed for something else: reading the project's billing status needs `resourcemanager.projects.get` on the project. Without it, unlinking still works, but every notification logs `Unable to read billing status.`, the "already disabled" check is skipped, and in billing-account mode the host-project check can't run. If `TARGET_PROJECT_ID` is a different project, grant Browser there too.
@@ -315,7 +317,7 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
     --update-env-vars=SIMULATE_DEACTIVATION=false
 ```
 
-From now on, when a notification arrives with `costAmount >= budgetAmount`, the project is unlinked.
+From now on, when a notification arrives with `costAmount >= budgetAmount`, the project is unlinked; in billing-account mode, every project on the account except the excluded ones and the host project.
 
 ### Step 9: Set up alerts
 
@@ -377,7 +379,12 @@ If you renamed the function, replace `billing-killer` in the filters first. If c
    gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
    ```
 
-   In billing-account mode, relink every project listed under `unlinked` in the `Billing account shutdown finished.` log line, or only the ones you still need.
+   In billing-account mode, relink the projects you still need. Each unlinked project has its own `Billing disabled successfully.` line. Rely on those rather than on the `unlinked` list of `Billing account shutdown finished.`: after a partial failure, a retry or a timeout, the unlinked projects are spread over several deliveries, and the summary line may be missing.
+
+   ```bash
+   gcloud logging read 'resource.labels.service_name="billing-killer" AND jsonPayload.message="Billing disabled successfully."' \
+       --freshness=7d --format="table(timestamp, jsonPayload.project_name)"
+   ```
 
 5. **Restart services.** Some resources can take up to 24 hours to come back, and some need a manual restart. Resources that Google deleted while billing was off cannot be recovered.
 
@@ -416,7 +423,7 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
 
 **I host the function in a different project. Anything to watch?** That project's billing must stay healthy. If its billing is disabled, for example because it sits on a free-trial account that runs out, the function stops working and nothing is protected. The errors and heartbeat alerts catch this.
 
-**Billing-account mode unlinked a project I didn't know about.** Tools such as Firebase and AI Studio can create projects for you, and those projects may be linked to your billing account. Run the simulation first and read `would_unlink`; add anything you must keep to `EXCLUDED_PROJECTS`. The simulation also lists `unmatched_excluded`: excluded IDs that match no linked project, usually typos.
+**Billing-account mode unlinked a project I didn't know about.** Tools such as Firebase and AI Studio can create projects for you, and those projects may be linked to your billing account. Run the simulation first and read `would_unlink`; add anything you must keep to `EXCLUDED_PROJECTS`. The simulation also lists `unmatched_excluded`: excluded IDs that match no linked project, usually typos. Live mode reports the same field, and logs a WARNING when nothing was unlinked because of it.
 
 **Can a notification be processed twice?** Yes: delivery is at least once. The function checks the billing status first, so a duplicate is harmless.
 

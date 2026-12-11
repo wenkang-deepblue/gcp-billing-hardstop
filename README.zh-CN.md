@@ -107,6 +107,8 @@ EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
 
 加上 `DRY_RUN=1`，就只打印命令、不实际执行。其他设置项列在脚本开头。
 
+如果函数已经存在，脚本会停下来，并显示它现有的环境变量。重新部署会替换掉**所有**环境变量，例如 `EXCLUDED_PROJECTS`，并重新打开模拟模式。请把要保留的设置全部传进去，再加上 `FORCE=1`；或者只用 `--update-env-vars` 修改单个变量（见[配置参考](#配置参考)）。
+
 ### 分步部署
 
 每次打开 Cloud Shell 时先设置一次这些变量，下面所有命令都会用到：
@@ -159,12 +161,12 @@ gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
 
 # 项目的只读权限，让函数能读取项目的结算状态。
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-    --member="serviceAccount:$SA" --role=roles/browser
+    --member="serviceAccount:$SA" --role=roles/browser --condition=None
 
 # Cloud Build 用默认 compute 服务账号构建函数。
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-    --role=roles/cloudbuild.builds.builder
+    --role=roles/cloudbuild.builds.builder --condition=None
 ```
 
 只授予 Billing Account Administrator 就足以完成解绑，这一点已经在真实项目上验证过。Browser 角色是另有用途：读取项目的结算状态需要项目上的 `resourcemanager.projects.get` 权限。没有它，解绑照样能完成，但每条通知都会记一条 `Unable to read billing status.`，「是否已经停用」的检查会被跳过，结算账号模式下对函数所在项目的自查也无法进行。如果 `TARGET_PROJECT_ID` 是另一个项目，也要在那个项目上授予 Browser。
@@ -315,7 +317,7 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
     --update-env-vars=SIMULATE_DEACTIVATION=false
 ```
 
-从现在起，只要收到 `costAmount >= budgetAmount` 的通知，项目就会被解绑。
+从现在起，只要收到 `costAmount >= budgetAmount` 的通知，项目就会被解绑；在结算账号模式下，被解绑的是账号里除排除项和函数所在项目以外的所有项目。
 
 ### 第 9 步：设置告警
 
@@ -377,7 +379,12 @@ done
    gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
    ```
 
-   在结算账号模式下，`Billing account shutdown finished.` 这条日志的 `unlinked` 字段列出了被解绑的项目。逐个重新绑定，或者只绑定你还需要的。
+   在结算账号模式下，重新绑定你还需要的项目。每个被解绑的项目都有一条自己的 `Billing disabled successfully.` 日志，请以这些日志为准，而不要只看 `Billing account shutdown finished.` 里的 `unlinked` 列表：遇到部分失败、重试或超时的情况，被解绑的项目会分散在多次投递里，那条汇总日志也可能没有。
+
+   ```bash
+   gcloud logging read 'resource.labels.service_name="billing-killer" AND jsonPayload.message="Billing disabled successfully."' \
+       --freshness=7d --format="table(timestamp, jsonPayload.project_name)"
+   ```
 
 5. **重启服务。** 有些资源最长可能要 24 小时才能恢复，有些需要手动重启。结算停用期间被 Google 删除的资源无法恢复。
 
@@ -416,7 +423,7 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
 
 **我把函数部署在另一个项目里，要注意什么？** 那个项目的结算必须一直正常。如果它的结算被停用了（例如挂在一个赠金会用完的免费试用账号上），函数就跑不起来，所有保护都会失效。错误告警和心跳告警能发现这种情况。
 
-**结算账号模式解绑了一个我不知道的项目。** Firebase、AI Studio 等工具会替你创建项目，这些项目可能挂在你的结算账号上。先跑一次模拟，看清 `would_unlink` 里有哪些项目；必须保留的，加进 `EXCLUDED_PROJECTS`。模拟日志还会列出 `unmatched_excluded`：没有匹配到任何已挂载项目的排除项，通常是拼写错误。
+**结算账号模式解绑了一个我不知道的项目。** Firebase、AI Studio 等工具会替你创建项目，这些项目可能挂在你的结算账号上。先跑一次模拟，看清 `would_unlink` 里有哪些项目；必须保留的，加进 `EXCLUDED_PROJECTS`。模拟日志还会列出 `unmatched_excluded`：没有匹配到任何已挂载项目的排除项，通常是拼写错误。真实模式也会记录这个字段；如果因此一个项目都没解绑，还会记一条 WARNING。
 
 **同一条通知会被处理两次吗？** 会，因为通知是「至少送达一次」。但函数每次都会先查结算状态，所以重复处理没有副作用。
 

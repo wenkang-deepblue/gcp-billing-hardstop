@@ -286,7 +286,7 @@ def test_project_mode_allow_list_ignores_other_accounts(billing, monkeypatch, ca
     monkeypatch.setenv("ALLOWED_BILLING_ACCOUNTS", "000000-000000-000000")
     main.stop_billing(event(notification(100), {"billingAccountId": "OTHER-BILLING-ACCOUNT"}))
     assert billing.updates == []
-    assert main.LOG_IGNORED in messages(capsys)
+    assert main.LOG_IGNORED_ACCOUNT in messages(capsys)
 
 
 def test_project_mode_allow_list_matches_case_and_prefix(billing, monkeypatch):
@@ -462,7 +462,7 @@ def test_account_mode_ignores_accounts_not_allowed(account, capsys):
     attrs = {**ACCOUNT_ATTRS, "billingAccountId": "OTHER-BILLING-ACCOUNT"}
     main.stop_billing(event(notification(100), attrs))
     assert account.updates == []
-    assert main.LOG_IGNORED in messages(capsys)
+    assert main.LOG_IGNORED_ACCOUNT in messages(capsys)
 
 
 def test_account_mode_missing_account_attribute_is_malformed(account, capsys):
@@ -618,3 +618,151 @@ def test_simulation_uses_notification_account_when_billing_info_unreadable(
     main.stop_billing(event(notification(100), {"billingAccountId": "000000-000000-000000"}))
     check = next(e for e in logs(capsys) if e["message"] == main.LOG_PERMISSION_CHECK)
     assert check["billing_account_name"] == ACCOUNT and check["can_unlink"] is True
+
+
+# --- Review fixes: non-API errors, live unmatched exclusions, log compatibility ----
+
+
+def test_account_mode_non_api_error_still_attempts_every_project(account, monkeypatch, capsys):
+    real_update = account.update_project_billing_info
+
+    def flaky(name, project_billing_info):
+        if name == "projects/beta":
+            raise exceptions.RetryError("deadline exceeded", cause=None)
+        return real_update(name, project_billing_info)
+
+    monkeypatch.setattr(account, "update_project_billing_info", flaky)
+    with pytest.raises(RuntimeError):
+        main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    assert account.updates == ["projects/alpha", "projects/gamma"]
+    done = next(e for e in logs(capsys) if e["message"] == main.LOG_ACCOUNT_DONE)
+    assert done["failed"] == ["beta"]
+
+
+def test_host_check_failure_never_blocks_the_shutdown(account, monkeypatch, capsys):
+    def broken(name):
+        raise exceptions.RetryError("deadline exceeded", cause=None)
+
+    monkeypatch.setattr(account, "get_project_billing_info", broken)
+    main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    assert account.updates == ["projects/alpha", "projects/beta", "projects/gamma"]
+    entries = logs(capsys)
+    messages_in_order = [e["message"] for e in entries]
+    assert messages_in_order.index(main.LOG_ACCOUNT_DONE) < len(messages_in_order) - 1
+    assert entries[-1]["severity"] == "WARNING"
+
+
+def test_host_check_runs_after_the_shutdown(account, capsys):
+    account.linked.add("host")
+    main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    order = [e["message"] for e in logs(capsys)]
+    assert order.index(main.LOG_ACCOUNT_DONE) < order.index(main.LOG_HOST_ON_ACCOUNT)
+
+
+def test_unreadable_billing_info_of_any_kind_still_unlinks(billing):
+    billing.info_error = exceptions.RetryError("deadline exceeded", cause=None)
+    main.stop_billing(event(notification(100)))
+    assert billing.updates == [(PROJECT, "")]
+
+
+def test_live_mode_reports_unmatched_exclusions(account, monkeypatch, capsys):
+    monkeypatch.setenv("EXCLUDED_PROJECTS", "alpha typo-project")
+    main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    done = next(e for e in logs(capsys) if e["message"] == main.LOG_ACCOUNT_DONE)
+    assert done["unmatched_excluded"] == ["typo-project"]
+
+
+def test_nothing_to_unlink_warns_about_unmatched_exclusions(account, monkeypatch, capsys):
+    monkeypatch.setenv("EXCLUDED_PROJECTS", "alpha beta gamma typo-project")
+    main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    entry = next(e for e in logs(capsys) if e["message"] == main.LOG_NOTHING_TO_UNLINK)
+    assert entry["severity"] == "WARNING" and entry["unmatched_excluded"] == ["typo-project"]
+
+
+def test_ignored_budget_message_is_unchanged_since_1_1():
+    assert main.LOG_IGNORED == "Ignoring budget notification for a different budget."
+
+
+def test_failure_log_names_the_billing_account(account, capsys):
+    account.list_error = exceptions.ServiceUnavailable("down")
+    with pytest.raises(exceptions.ServiceUnavailable):
+        main.stop_billing(event(notification(100), ACCOUNT_ATTRS))
+    assert logs(capsys)[-1]["billing_account_id"] == "000000-000000-000000"
+
+
+# --- deploy.sh against a fake gcloud --------------------------------------------
+
+FAKE_GCLOUD = """#!/bin/sh
+echo "gcloud $*" >> "$FAKE_LOG"
+case "$*" in
+  "projects describe"*) echo 123456789012 ;;
+  "functions describe"*)
+    case "$FAKE_FUNCTION" in
+      exists) echo "serviceConfig: {environmentVariables: {EXCLUDED_PROJECTS: keep-me}}" ;;
+      denied) echo "ERROR: PERMISSION_DENIED: caller lacks permission" >&2; exit 1 ;;
+      *) echo "ERROR: Resource 'functions/x' was not found" >&2; exit 1 ;;
+    esac ;;
+  "billing projects describe"*) echo "billingAccounts/XXXXXX-XXXXXX-XXXXXX" ;;
+  *describe*) echo "ERROR: NOT_FOUND: Resource not found" >&2; exit 1 ;;
+esac
+exit 0
+"""
+
+
+def fake_deploy(tmp_path, function="absent", **settings):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gcloud = bin_dir / "gcloud"
+    gcloud.write_text(FAKE_GCLOUD)
+    gcloud.chmod(0o755)
+    log = tmp_path / "gcloud.log"
+    log.write_text("")
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "FAKE_FUNCTION": function,
+        "PROJECT_ID": "demo",
+        "BILLING_ACCOUNT_ID": "XXXXXX-XXXXXX-XXXXXX",
+        "EXPECTED_BUDGET_ID": "b1",
+        **settings,
+    }
+    result = subprocess.run(["bash", str(DEPLOY)], env=env, capture_output=True, text=True)
+    return result, log.read_text()
+
+
+def test_deploy_creates_a_new_function(tmp_path):
+    result, calls = fake_deploy(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "functions deploy" in calls
+
+
+def test_deploy_refuses_to_overwrite_an_existing_function(tmp_path):
+    result, calls = fake_deploy(tmp_path, function="exists")
+    assert result.returncode != 0
+    assert "FORCE=1" in result.stderr and "keep-me" in result.stderr
+    assert "functions deploy" not in calls
+    assert "add-iam-policy-binding" not in calls  # stops before changing anything
+
+
+def test_deploy_overwrites_with_force(tmp_path):
+    result, calls = fake_deploy(tmp_path, function="exists", FORCE="1")
+    assert result.returncode == 0, result.stderr
+    assert "functions deploy" in calls
+
+
+def test_deploy_stops_when_existence_is_unknown(tmp_path):
+    result, calls = fake_deploy(tmp_path, function="denied")
+    assert result.returncode != 0
+    assert "PERMISSION_DENIED" in result.stderr
+    assert "functions deploy" not in calls
+
+
+def test_deploy_normalizes_the_billing_account_id(tmp_path):
+    result, calls = fake_deploy(
+        tmp_path,
+        BILLING_ACCOUNT_ID="billingAccounts/xxxxxx-xxxxxx-xxxxxx",
+        PROTECT_SCOPE="billing_account",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "billed to the account it protects" in result.stderr
+    assert "ALLOWED_BILLING_ACCOUNTS=XXXXXX-XXXXXX-XXXXXX" in calls
