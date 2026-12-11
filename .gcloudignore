@@ -1,0 +1,15 @@
+# Files that are not uploaded with the function. Only main.py and
+# requirements.txt are needed at runtime; keep .private-denylist and .venv
+# on your machine.
+#!include:.gitignore
+.git/
+.gitignore
+.gcloudignore
+.github/
+monitoring/
+scripts/
+snapshots/
+tests/
+*.md
+pyproject.toml
+requirements-dev.txt

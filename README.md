@@ -20,7 +20,7 @@ Cloud Billing budget ──(several times a day)──▶ Pub/Sub topic ──�
 ```
 
 1. A **budget** publishes its status to a Pub/Sub topic several times a day, even when nothing is spent.
-2. The **function** `stop_billing()` decodes each notification. When `costAmount >= budgetAmount`, it unlinks the project from its billing account.
+2. The **function** `stop_billing()` decodes each notification. When `costAmount >= budgetAmount`, it unlinks the project from its billing account, or, in [billing-account mode](#protect-one-project-or-a-whole-billing-account), every project on the billing account.
 3. Without a billing account, Google stops the project's paid services, including this function.
 
 What `main.py` adds on top of the official sample:
@@ -29,15 +29,17 @@ What `main.py` adds on top of the official sample:
 |---|---|
 | `SIMULATE_DEACTIVATION=true` by default, with a **permission self-check** | A dry run tells you whether the service account could really unlink the project, instead of finding out during a real incident. |
 | `EXPECTED_BUDGET_ID` | Acts only on the budgets you name. IDs are unique; display names can be duplicated or renamed. |
+| `PROTECT_SCOPE=billing_account` | Protects credits shared by many projects: unlinks every project on the billing account, except the ones you exclude. |
 | Idempotent | Notifications are delivered at least once and can arrive twice or out of order. Billing status is checked before every unlink. |
 | Retry only what can succeed | Malformed messages are logged and dropped; API and permission errors raise so that Pub/Sub retries them. |
 | Structured logs with stable messages | The [alert policies](#step-9-set-up-alerts) in `monitoring/` match on them. |
+| `scripts/deploy.sh` | Sets up the service account, topic, permissions and function in one command, always in simulation mode. |
 | Unit tests | Every branch of the shutdown logic is tested without touching GCP. |
 
 ## Important limitations
 
 1. **It is not real-time.** Notifications arrive several times a day, but the cost data behind them can lag by several hours. A burst of usage is often reported 3 to 6 hours after it happened. Set the budget **below** the most you can afford to lose.
-2. **It is destructive.** Unlinking stops every service in the project, free-tier services included. Google warns that resources "might be irretrievably deleted". Back up anything you cannot lose.
+2. **It is destructive.** Unlinking stops every service in the project (in billing-account mode, in every project on the account), free-tier services included. Google warns that resources "might be irretrievably deleted". Back up anything you cannot lose.
 3. **Recovery is manual and can be slow.** After relinking, Google says resources can take up to 24 hours to come back, and some services need a manual restart. See [Recovery](#recovery-after-a-shutdown).
 4. **It is not a replacement for key hygiene, quotas and least privilege.** See [Defense in depth](#defense-in-depth).
 
@@ -57,6 +59,21 @@ Why setup B uses two budgets:
 
 > A billing account that is still a **free trial** (not upgraded) is never charged real money: it stops when the trial credits run out. You need this project once you upgrade.
 
+### Protect one project or a whole billing account
+
+| `PROTECT_SCOPE` | What is unlinked | Use it when |
+|---|---|---|
+| `project` (default) | `TARGET_PROJECT_ID` only | The budget is about one project. |
+| `billing_account` | **Every** project linked to the billing account, except `EXCLUDED_PROJECTS` and the project that hosts the function | Credits or money are shared by many projects, including ones you forget about. |
+
+Billing-account mode exists because credits belong to the billing account, not to a project. A budget filtered to one project doesn't see the others draining the same credits, and projects that Firebase or AI Studio create for you can end up on the same account without you noticing. In billing-account mode:
+
+- Create the budgets **without** `--filter-projects`, so they count the whole account. **Switching an existing deployment?** Every budget already connected to the topic, including ones filtered to a single project, will now unlink the whole account when it fires.
+- `ALLOWED_BILLING_ACCOUNTS` is required. Notifications from any other billing account are ignored.
+- **Host the function in a project on a different billing account.** The function never unlinks its own project, so that project's costs are not protected; and if the protected account is ever disabled, the function goes down with it. The function logs an ERROR on every notification while its project is on the protected account. To accept this on purpose, add the host project to `EXCLUDED_PROJECTS`, and the log becomes a WARNING.
+- Unlinking is attempted for every project. If some fail, the rest are still unlinked, then the error is raised and the retry handles only the projects that are still linked. A project that can never be unlinked, for example one [locked to its billing account](#prerequisites), makes every notification retry: add it to `EXCLUDED_PROJECTS`.
+- The service account needs `billing.resourceAssociations.list` **and** `billing.resourceAssociations.delete` on the billing account. Billing Account Administrator has both; the project-level role is not enough here.
+
 ## Prerequisites
 
 - **The project must not be locked to its billing account.** Google: "You can't disable billing on a project that's locked to a billing account." Check in the console under `Billing` → `Account management`, then the three dots next to your project. If `Lock billing` is not greyed out, the project is not locked.
@@ -69,6 +86,28 @@ Why setup B uses two budgets:
   ![cloud_shell](/snapshots/cloud_shell.png)
 
 ## Deployment
+
+### Quick deploy
+
+`scripts/deploy.sh` runs steps 1, 3, 4 and 6 below in one go. It reuses resources that already exist and **always deploys in simulation mode**, so running it again is safe. You still create the budgets (step 5), test (step 7), go live (step 8) and set up alerts (step 9) yourself.
+
+```bash
+git clone https://github.com/wenkang-deepblue/gcp-billing-hardstop.git
+cd gcp-billing-hardstop
+
+# Project mode
+PROJECT_ID=YOUR_PROJECT_ID BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX \
+EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
+
+# Billing-account mode
+PROJECT_ID=YOUR_HOST_PROJECT_ID BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX \
+PROTECT_SCOPE=billing_account EXCLUDED_PROJECTS="keep-this-project" \
+EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
+```
+
+Add `DRY_RUN=1` to print the commands without running them. The other settings are listed at the top of the script.
+
+### Step by step
 
 Set these once per Cloud Shell session. Every command below uses them.
 
@@ -97,7 +136,7 @@ git clone https://github.com/wenkang-deepblue/gcp-billing-hardstop.git
 cd gcp-billing-hardstop
 ```
 
-Only `main.py` and `requirements.txt` are needed at runtime.
+Only `main.py` and `requirements.txt` are needed at runtime, and `.gcloudignore` makes sure only these two files are uploaded.
 
 ### Step 3: Create the Pub/Sub topic
 
@@ -118,11 +157,17 @@ gcloud iam service-accounts create billing-killer --display-name="Billing Hardst
 gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
     --member="serviceAccount:$SA" --role=roles/billing.admin
 
+# Read-only access to the project, so the function can read its billing status.
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:$SA" --role=roles/browser
+
 # Cloud Build builds the function as the default compute service account.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
     --role=roles/cloudbuild.builds.builder
 ```
+
+Billing Account Administrator alone is enough to unlink; this was verified on a real project. The Browser role is needed for something else: reading the project's billing status needs `resourcemanager.projects.get` on the project. Without it, unlinking still works, but every notification logs `Unable to read billing status.`, the "already disabled" check is skipped, and in billing-account mode the host-project check can't run. If `TARGET_PROJECT_ID` is a different project, grant Browser there too.
 
 You can also grant the billing role in the console: `Billing` → `Account management` → `Add principal`, enter the service account, choose `Billing Account Administrator`, then `Save`.
 
@@ -133,7 +178,7 @@ Billing Account Administrator is broad: it lets the account change budgets and p
 - `billing.resourceAssociations.delete` on the billing account, or
 - `resourcemanager.projects.deleteBillingAssignment` on the project (Project Billing Manager).
 
-Google's role table lists either one for unlinking, but its summary asks for roles on both sides. If you try a narrower setup, verify it with the [simulation test](#step-7-test-in-simulation-mode): the `Permission check.` log line reports what the account really has.
+Google's role table lists either one for unlinking, but its summary asks for roles on both sides. If you try a narrower setup, verify it with the [simulation test](#step-7-test-in-simulation-mode): the `Permission check.` log line reports what the account really has. Billing-account mode needs the account-level permissions, plus `billing.resourceAssociations.list`.
 
 > Only if Pub/Sub was enabled in your project **on or before April 8, 2021**, also run:
 > `gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com" --role=roles/iam.serviceAccountTokenCreator`
@@ -184,7 +229,7 @@ gcloud billing budgets create --billing-account="$BILLING_ACCOUNT_ID" \
 
 Read the remaining credits under `Billing` → `Credits`. That page shows amounts in the billing account's currency. Choose a buffer that covers a few hours of your worst-case usage, because cost data lags. Every time you add credits, raise the credit guard's amount.
 
-> **Credits are shared across the billing account.** If other projects use the same account, their usage is not counted by a budget that is filtered to this project. You can drop `--filter-projects` so the credit guard counts the whole account, but this function still unlinks only `TARGET_PROJECT_ID`. Projects that Firebase or AI Studio create for you are linked to the same account and are easy to miss.
+> **Credits are shared across the billing account.** If other projects use the same account, their usage is not counted by a budget that is filtered to this project. You can drop `--filter-projects` so the credit guard counts the whole account, but in project mode the function still unlinks only `TARGET_PROJECT_ID`. To stop every project on the account, use [billing-account mode](#protect-one-project-or-a-whole-billing-account). Projects that Firebase or AI Studio create for you can sit on the same account and are easy to miss.
 
 Write down the budget IDs for step 6:
 
@@ -211,6 +256,7 @@ gcloud functions deploy billing-killer \
     --service-account="$SA" \
     --trigger-service-account="$SA" \
     --max-instances=1 \
+    --timeout=300s \
     --set-env-vars="TARGET_PROJECT_ID=$PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_ID=YOUR_BUDGET_ID"
 
 # Let the trigger invoke the function.
@@ -219,6 +265,16 @@ gcloud functions add-invoker-policy-binding billing-killer \
 ```
 
 `--retry` matters: without it, a single transient failure drops the event.
+
+If the first deploy fails with `Caller does not have required permission to use project` (Eventarc trigger validation), the newly enabled APIs are still propagating. Wait a few minutes and run the same command again.
+
+For **billing-account mode**, replace the `--set-env-vars` line with:
+
+```bash
+    --set-env-vars="^|^PROTECT_SCOPE=billing_account|ALLOWED_BILLING_ACCOUNTS=$BILLING_ACCOUNT_ID|EXCLUDED_PROJECTS=|SIMULATE_DEACTIVATION=true|EXPECTED_BUDGET_ID=YOUR_BUDGET_ID"
+```
+
+`^|^` makes `|` the separator, so a list such as `EXCLUDED_PROJECTS=a,b` keeps its commas.
 
 ### Step 7: Test in simulation mode
 
@@ -234,7 +290,7 @@ Then read the logs (wait about a minute):
 
 ```bash
 gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="billing-killer"' \
-    --freshness=10m --format="table(timestamp, severity, jsonPayload.message, jsonPayload.can_unlink)"
+    --freshness=10m --format="table(timestamp, severity, jsonPayload.message, jsonPayload.can_list, jsonPayload.can_unlink, jsonPayload.would_unlink.list())"
 ```
 
 You should see, in order:
@@ -243,6 +299,8 @@ You should see, in order:
 2. `Budget threshold reached. Starting billing shutdown flow.`
 3. `Permission check.` with **`can_unlink` = `True`**. If it is `False`, fix the permissions from step 4 before going further.
 4. `Simulation mode enabled. Billing disable skipped.`
+
+In billing-account mode, `Permission check.` also shows `can_list`, and the simulation line lists the projects it `would_unlink` and the ones it `kept_projects`. Check both lists carefully.
 
 ![cloud_run_logs](/snapshots/cloud_run_logs.png)
 
@@ -319,13 +377,18 @@ If you renamed the function, replace `billing-killer` in the filters first. If c
    gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
    ```
 
+   In billing-account mode, relink every project listed under `unlinked` in the `Billing account shutdown finished.` log line, or only the ones you still need.
+
 5. **Restart services.** Some resources can take up to 24 hours to come back, and some need a manual restart. Resources that Google deleted while billing was off cannot be recovered.
 
 ## Configuration reference
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TARGET_PROJECT_ID` | project the function runs in | Project to unlink. Falls back to `GCP_PROJECT`, `GOOGLE_CLOUD_PROJECT`, then the metadata server. |
+| `PROTECT_SCOPE` | `project` | `project`: unlink one project. `billing_account`: unlink every project on the billing account. Any other value is logged as an error and nothing is unlinked. |
+| `TARGET_PROJECT_ID` | project the function runs in | Project mode: project to unlink. Falls back to `GCP_PROJECT`, `GOOGLE_CLOUD_PROJECT`, then the metadata server. |
+| `ALLOWED_BILLING_ACCOUNTS` | *(empty)* | Billing account IDs, separated by spaces or commas. Notifications from other accounts are ignored. **Required** in billing-account mode, optional in project mode. |
+| `EXCLUDED_PROJECTS` | *(empty)* | Billing-account mode: project IDs to keep linked, separated by spaces or commas. The project that hosts the function is always kept. |
 | `SIMULATE_DEACTIVATION` | `true` | `true`: log and check permissions only. `false`: really unlink. |
 | `EXPECTED_BUDGET_ID` | *(empty: any budget)* | One or more budget IDs, separated by spaces or commas. Other budgets are ignored. **Recommended.** |
 | `EXPECTED_BUDGET_NAME` | *(empty)* | Exact budget display name. Kept for compatibility; prefer `EXPECTED_BUDGET_ID`. |
@@ -352,6 +415,8 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
 **I relinked the project and it was unlinked again within the hour.** The budget was still exceeded. See [Recovery](#recovery-after-a-shutdown).
 
 **I host the function in a different project. Anything to watch?** That project's billing must stay healthy. If its billing is disabled, for example because it sits on a free-trial account that runs out, the function stops working and nothing is protected. The errors and heartbeat alerts catch this.
+
+**Billing-account mode unlinked a project I didn't know about.** Tools such as Firebase and AI Studio can create projects for you, and those projects may be linked to your billing account. Run the simulation first and read `would_unlink`; add anything you must keep to `EXCLUDED_PROJECTS`. The simulation also lists `unmatched_excluded`: excluded IDs that match no linked project, usually typos.
 
 **Can a notification be processed twice?** Yes: delivery is at least once. The function checks the billing status first, so a duplicate is harmless.
 

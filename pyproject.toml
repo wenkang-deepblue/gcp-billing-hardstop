@@ -1,6 +1,6 @@
 [project]
 name = "gcp-billing-hardstop"
-version = "1.1.0"
+version = "2.0.0"
 description = "Automatically unlink a GCP project from its billing account when a budget is reached."
 requires-python = ">=3.11"
 license = "GPL-3.0-only"

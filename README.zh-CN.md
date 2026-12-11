@@ -20,7 +20,7 @@ Cloud Billing 预算 ──（每天多次）──▶ Pub/Sub 主题 ──▶ 
 ```
 
 1. **预算**每天会多次向 Pub/Sub 主题发送当前状态，即使没有任何花费也会发。
-2. **函数** `stop_billing()` 解析每一条通知。当 `costAmount >= budgetAmount` 时，把项目和结算账号解绑。
+2. **函数** `stop_billing()` 解析每一条通知。当 `costAmount >= budgetAmount` 时，把项目和结算账号解绑；在[结算账号模式](#保护一个项目还是整个结算账号)下，则解绑这个结算账号下的所有项目。
 3. 项目没有了结算账号，Google 就会停掉项目里的付费服务，包括这个函数自己。
 
 `main.py` 在官方示例的基础上增加了：
@@ -29,15 +29,17 @@ Cloud Billing 预算 ──（每天多次）──▶ Pub/Sub 主题 ──▶ 
 |---|---|
 | 默认 `SIMULATE_DEACTIVATION=true`，并带**权限自检** | 演练时就能知道服务账号能不能真的解绑，而不是等到真出事才发现。 |
 | `EXPECTED_BUDGET_ID` | 只响应你指定的预算。预算 ID 是唯一的，显示名称则可能重名或被改掉。 |
+| `PROTECT_SCOPE=billing_account` | 保护多个项目共用的赠金：解绑结算账号下的所有项目，你排除的项目除外。 |
 | 幂等 | 通知「至少送达一次」，可能重复，也可能乱序。每次解绑前都会先查一次结算状态。 |
 | 只重试有可能成功的情况 | 格式错误的消息只记日志、不重试；API 错误和权限错误会抛出，让 Pub/Sub 重试。 |
 | 结构化日志，日志消息保持稳定 | `monitoring/` 里的[告警策略](#第-9-步设置告警)就是按这些消息匹配的。 |
+| `scripts/deploy.sh` | 一条命令建好服务账号、主题、权限和函数，并且总是以模拟模式部署。 |
 | 单元测试 | 停机逻辑的每个分支都有测试，不需要连接 GCP。 |
 
 ## 重要限制
 
 1. **它不是实时的。** 通知每天会来很多次，但通知背后的费用数据可能滞后好几个小时。一次突发用量，常常要过 3 到 6 小时才会计入预算。所以预算金额要设得**低于**你能承受的最大损失。
-2. **它是破坏性的。** 解绑会停掉项目里的所有服务，免费层服务也包括在内。Google 明确警告，资源「可能会被永久删除」。不能丢的数据请先备份。
+2. **它是破坏性的。** 解绑会停掉项目里的所有服务（结算账号模式下是账号里所有项目的所有服务），免费层服务也包括在内。Google 明确警告，资源「可能会被永久删除」。不能丢的数据请先备份。
 3. **恢复要手动操作，而且可能很慢。** 重新绑定后，Google 说资源最长可能要 24 小时才能恢复，有些服务还需要手动重启。见[停机后的恢复](#停机后的恢复)。
 4. **它不能替代密钥管理、配额和最小权限。** 见[多层防护](#多层防护)。
 
@@ -57,6 +59,21 @@ Cloud Billing 预算 ──（每天多次）──▶ Pub/Sub 主题 ──▶ 
 
 > 还处于**免费试用**（没有升级）的结算账号不会扣真钱：试用赠金用完就会自动停用。升级之后才需要本项目。
 
+### 保护一个项目还是整个结算账号
+
+| `PROTECT_SCOPE` | 解绑什么 | 适用场景 |
+|---|---|---|
+| `project`（默认） | 只解绑 `TARGET_PROJECT_ID` | 预算只针对一个项目。 |
+| `billing_account` | 结算账号下的**所有**项目，`EXCLUDED_PROJECTS` 和函数所在的项目除外 | 赠金或费用由多个项目共用，其中可能有你已经忘掉的项目。 |
+
+之所以需要结算账号模式，是因为赠金属于结算账号，而不属于某个项目。只针对一个项目的预算，看不到其他项目也在消耗同一笔赠金；Firebase 或 AI Studio 替你创建的项目，也可能在你没注意的情况下挂到这个账号上。使用结算账号模式时：
+
+- 创建预算时**不要**加 `--filter-projects`，让预算统计整个账号。**从已有部署切换过来？** 已经连到这个主题的所有预算，包括只针对单个项目的预算，一旦触发，都会解绑整个账号。
+- 必须设置 `ALLOWED_BILLING_ACCOUNTS`。来自其他结算账号的通知一律忽略。
+- **把函数部署在挂在另一个结算账号上的项目里。** 函数永远不会解绑自己所在的项目，所以这个项目的费用不受保护；而且一旦受保护的账号被停用，函数也会跟着停掉。只要函数所在的项目挂在受保护的账号上，每收到一条通知都会记一条 ERROR 日志。如果你是有意这样安排的，把函数所在的项目加进 `EXCLUDED_PROJECTS`，日志就会降为 WARNING。
+- 函数会尝试解绑每一个项目。即使有的失败，其余的也照样解绑，最后再抛出错误；重试时只会处理仍然挂着的项目。如果某个项目永远无法解绑，例如[锁定了结算账号](#前提条件)的项目，每条通知都会一直重试，请把它加进 `EXCLUDED_PROJECTS`。
+- 服务账号在结算账号上需要 `billing.resourceAssociations.list` **和** `billing.resourceAssociations.delete` 两项权限。Billing Account Administrator 两项都有；项目级的角色在这里不够用。
+
 ## 前提条件
 
 - **项目不能被锁定（lock）到结算账号。** Google 的原话是：「You can't disable billing on a project that's locked to a billing account.」在控制台的 `Billing` → `Account management` 里，点项目旁边的三个点：如果 `Lock billing` 不是灰色，就说明没有锁定。
@@ -69,6 +86,28 @@ Cloud Billing 预算 ──（每天多次）──▶ Pub/Sub 主题 ──▶ 
   ![cloud_shell](/snapshots/cloud_shell.png)
 
 ## 部署
+
+### 一键部署
+
+`scripts/deploy.sh` 会一次完成下面的第 1、3、4、6 步。已经存在的资源会直接沿用，并且**总是以模拟模式部署**，所以重复运行也是安全的。创建预算（第 5 步）、测试（第 7 步）、切换到真实模式（第 8 步）和设置告警（第 9 步）仍然需要你自己做。
+
+```bash
+git clone https://github.com/wenkang-deepblue/gcp-billing-hardstop.git
+cd gcp-billing-hardstop
+
+# 项目模式
+PROJECT_ID=YOUR_PROJECT_ID BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX \
+EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
+
+# 结算账号模式
+PROJECT_ID=YOUR_HOST_PROJECT_ID BILLING_ACCOUNT_ID=XXXXXX-XXXXXX-XXXXXX \
+PROTECT_SCOPE=billing_account EXCLUDED_PROJECTS="keep-this-project" \
+EXPECTED_BUDGET_ID=YOUR_BUDGET_ID scripts/deploy.sh
+```
+
+加上 `DRY_RUN=1`，就只打印命令、不实际执行。其他设置项列在脚本开头。
+
+### 分步部署
 
 每次打开 Cloud Shell 时先设置一次这些变量，下面所有命令都会用到：
 
@@ -97,7 +136,7 @@ git clone https://github.com/wenkang-deepblue/gcp-billing-hardstop.git
 cd gcp-billing-hardstop
 ```
 
-运行时只需要 `main.py` 和 `requirements.txt`。
+运行时只需要 `main.py` 和 `requirements.txt`，`.gcloudignore` 保证部署时只上传这两个文件。
 
 ### 第 3 步：创建 Pub/Sub 主题
 
@@ -118,11 +157,17 @@ gcloud iam service-accounts create billing-killer --display-name="Billing Hardst
 gcloud billing accounts add-iam-policy-binding "$BILLING_ACCOUNT_ID" \
     --member="serviceAccount:$SA" --role=roles/billing.admin
 
+# 项目的只读权限，让函数能读取项目的结算状态。
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:$SA" --role=roles/browser
+
 # Cloud Build 用默认 compute 服务账号构建函数。
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
     --role=roles/cloudbuild.builds.builder
 ```
+
+只授予 Billing Account Administrator 就足以完成解绑，这一点已经在真实项目上验证过。Browser 角色是另有用途：读取项目的结算状态需要项目上的 `resourcemanager.projects.get` 权限。没有它，解绑照样能完成，但每条通知都会记一条 `Unable to read billing status.`，「是否已经停用」的检查会被跳过，结算账号模式下对函数所在项目的自查也无法进行。如果 `TARGET_PROJECT_ID` 是另一个项目，也要在那个项目上授予 Browser。
 
 结算账号的角色也可以在控制台里授予：`Billing` → `Account management` → `Add principal`，填入服务账号，选择 `Billing Account Administrator`，然后点 `Save`。
 
@@ -133,7 +178,7 @@ Billing Account Administrator 的权限很大：它可以修改整个结算账�
 - 结算账号上的 `billing.resourceAssociations.delete`；或
 - 项目上的 `resourcemanager.projects.deleteBillingAssignment`（Project Billing Manager）。
 
-Google 的权限表里，解绑这一项写的是二者任一即可，但页面的总结又要求两边都有角色。如果你想尝试更小的权限组合，请用[模拟测试](#第-7-步在模拟模式下测试)验证：日志里的 `Permission check.` 会报告这个账号实际拥有哪些权限。
+Google 的权限表里，解绑这一项写的是二者任一即可，但页面的总结又要求两边都有角色。如果你想尝试更小的权限组合，请用[模拟测试](#第-7-步在模拟模式下测试)验证：日志里的 `Permission check.` 会报告这个账号实际拥有哪些权限。结算账号模式需要结算账号上的权限，另外还需要 `billing.resourceAssociations.list`。
 
 > 只有当你的项目在 **2021 年 4 月 8 日或之前**启用过 Pub/Sub 时，才需要再运行：
 > `gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com" --role=roles/iam.serviceAccountTokenCreator`
@@ -184,7 +229,7 @@ gcloud billing budgets create --billing-account="$BILLING_ACCOUNT_ID" \
 
 剩余赠金在 `Billing` → `Credits` 页面查看，那里显示的是结算账号自己的币种。缓冲要够覆盖几个小时的最坏用量，因为费用数据有延迟。每次加了赠金，都要同步调高赠金预算的金额。
 
-> **赠金是整个结算账号共用的。** 如果同一个账号下还有别的项目，限定在本项目的预算统计不到它们的用量。你可以去掉 `--filter-projects`，让赠金预算统计整个账号；但函数仍然只会解绑 `TARGET_PROJECT_ID` 这一个项目。Firebase 或 AI Studio 替你自动创建的项目也挂在同一个账号下，很容易被忽略。
+> **赠金是整个结算账号共用的。** 如果同一个账号下还有别的项目，限定在本项目的预算统计不到它们的用量。你可以去掉 `--filter-projects`，让赠金预算统计整个账号；但在项目模式下，函数仍然只会解绑 `TARGET_PROJECT_ID` 这一个项目。想停掉账号下的所有项目，请用[结算账号模式](#保护一个项目还是整个结算账号)。Firebase 或 AI Studio 替你自动创建的项目也可能挂在同一个账号下，很容易被忽略。
 
 记下预算 ID，第 6 步要用：
 
@@ -211,6 +256,7 @@ gcloud functions deploy billing-killer \
     --service-account="$SA" \
     --trigger-service-account="$SA" \
     --max-instances=1 \
+    --timeout=300s \
     --set-env-vars="TARGET_PROJECT_ID=$PROJECT_ID,SIMULATE_DEACTIVATION=true,EXPECTED_BUDGET_ID=YOUR_BUDGET_ID"
 
 # 允许触发器调用函数。
@@ -219,6 +265,16 @@ gcloud functions add-invoker-policy-binding billing-killer \
 ```
 
 `--retry` 很重要：没有它，一次临时失败就会让这条事件丢失。
+
+如果第一次部署报错 `Caller does not have required permission to use project`（Eventarc 触发器校验失败），说明刚启用的 API 还在生效中。等几分钟，再运行一次同样的命令即可。
+
+如果用**结算账号模式**，把 `--set-env-vars` 那一行换成：
+
+```bash
+    --set-env-vars="^|^PROTECT_SCOPE=billing_account|ALLOWED_BILLING_ACCOUNTS=$BILLING_ACCOUNT_ID|EXCLUDED_PROJECTS=|SIMULATE_DEACTIVATION=true|EXPECTED_BUDGET_ID=YOUR_BUDGET_ID"
+```
+
+开头的 `^|^` 把分隔符换成 `|`，这样 `EXCLUDED_PROJECTS=a,b` 这样的列表就能保留逗号。
 
 ### 第 7 步：在模拟模式下测试
 
@@ -234,7 +290,7 @@ gcloud pubsub topics publish billing-alerts \
 
 ```bash
 gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="billing-killer"' \
-    --freshness=10m --format="table(timestamp, severity, jsonPayload.message, jsonPayload.can_unlink)"
+    --freshness=10m --format="table(timestamp, severity, jsonPayload.message, jsonPayload.can_list, jsonPayload.can_unlink, jsonPayload.would_unlink.list())"
 ```
 
 应该依次看到：
@@ -243,6 +299,8 @@ gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.serv
 2. `Budget threshold reached. Starting billing shutdown flow.`
 3. `Permission check.`，并且 **`can_unlink` 为 `True`**。如果是 `False`，先回到第 4 步把权限补齐，再继续。
 4. `Simulation mode enabled. Billing disable skipped.`
+
+在结算账号模式下，`Permission check.` 还会显示 `can_list`；模拟日志会列出将要解绑的项目（`would_unlink`）和保留的项目（`kept_projects`）。请仔细核对这两份清单。
 
 ![cloud_run_logs](/snapshots/cloud_run_logs.png)
 
@@ -319,13 +377,18 @@ done
    gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
    ```
 
+   在结算账号模式下，`Billing account shutdown finished.` 这条日志的 `unlinked` 字段列出了被解绑的项目。逐个重新绑定，或者只绑定你还需要的。
+
 5. **重启服务。** 有些资源最长可能要 24 小时才能恢复，有些需要手动重启。结算停用期间被 Google 删除的资源无法恢复。
 
 ## 配置参考
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|
-| `TARGET_PROJECT_ID` | 函数所在的项目 | 要解绑的项目。依次回退到 `GCP_PROJECT`、`GOOGLE_CLOUD_PROJECT`、metadata 服务器。 |
+| `PROTECT_SCOPE` | `project` | `project`：解绑一个项目；`billing_account`：解绑结算账号下的所有项目。其他值会记一条错误日志，不解绑任何项目。 |
+| `TARGET_PROJECT_ID` | 函数所在的项目 | 项目模式下要解绑的项目。依次回退到 `GCP_PROJECT`、`GOOGLE_CLOUD_PROJECT`、metadata 服务器。 |
+| `ALLOWED_BILLING_ACCOUNTS` | （空） | 结算账号 ID，用空格或逗号分隔。其他账号的通知会被忽略。结算账号模式下**必须设置**，项目模式下可选。 |
+| `EXCLUDED_PROJECTS` | （空） | 结算账号模式下要保留的项目 ID，用空格或逗号分隔。函数所在的项目总是保留。 |
 | `SIMULATE_DEACTIVATION` | `true` | `true`：只记日志、检查权限；`false`：真的解绑。 |
 | `EXPECTED_BUDGET_ID` | （空：接受任何预算） | 一个或多个预算 ID，用空格或逗号分隔。其他预算的通知会被忽略。**推荐设置。** |
 | `EXPECTED_BUDGET_NAME` | （空） | 预算显示名称，必须完全一致。为兼容旧版保留，建议改用 `EXPECTED_BUDGET_ID`。 |
@@ -352,6 +415,8 @@ gcloud functions deploy billing-killer --gen2 --region="$REGION" --source=. \
 **重新绑定后，一小时内又被解绑了。** 因为预算仍然超额。见[停机后的恢复](#停机后的恢复)。
 
 **我把函数部署在另一个项目里，要注意什么？** 那个项目的结算必须一直正常。如果它的结算被停用了（例如挂在一个赠金会用完的免费试用账号上），函数就跑不起来，所有保护都会失效。错误告警和心跳告警能发现这种情况。
+
+**结算账号模式解绑了一个我不知道的项目。** Firebase、AI Studio 等工具会替你创建项目，这些项目可能挂在你的结算账号上。先跑一次模拟，看清 `would_unlink` 里有哪些项目；必须保留的，加进 `EXCLUDED_PROJECTS`。模拟日志还会列出 `unmatched_excluded`：没有匹配到任何已挂载项目的排除项，通常是拼写错误。
 
 **同一条通知会被处理两次吗？** 会，因为通知是「至少送达一次」。但函数每次都会先查结算状态，所以重复处理没有副作用。
 

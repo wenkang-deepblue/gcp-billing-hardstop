@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+Backward compatible: without `PROTECT_SCOPE`, the function behaves exactly like 1.1.
+
+### Added
+- **Billing-account mode** (`PROTECT_SCOPE=billing_account`): unlinks every project on the billing account that sent the notification, except `EXCLUDED_PROJECTS` and the project that hosts the function. Every project is attempted before a failure is raised for retry. Simulation checks the list and unlink permissions on the account first, then logs `would_unlink`, `kept_projects` and `unmatched_excluded` (exclusions that match no linked project).
+- `ALLOWED_BILLING_ACCOUNTS`: act only on notifications from the listed billing accounts. Required in billing-account mode, optional in project mode.
+- Host-project check: in billing-account mode, an ERROR is logged on every notification while the function's own project is billed to the protected account (WARNING if that project is in `EXCLUDED_PROJECTS`).
+- `EXCLUDED_PROJECTS` accepts IDs with or without a `projects/` prefix, in any case.
+- `scripts/deploy.sh`: enables the APIs, creates the topic and service account, grants permissions and deploys in simulation mode. Idempotent; warns before putting a live function back into simulation; `DRY_RUN=1` prints the commands.
+- Deploy commands now set `--timeout=300s`, so billing-account mode has time to unlink many projects.
+- `.gcloudignore`: deploys upload only `main.py` and `requirements.txt` (never `.venv` or `.private-denylist`).
+- Step 4 and `scripts/deploy.sh` grant the service account the read-only Browser role on the project, so the function can read billing status.
+- Invalid configuration (an unknown `PROTECT_SCOPE`, a missing allow-list) is logged at ERROR and acknowledged instead of retried.
+
+### Fixed
+- Simulation in project mode: when the project's billing info can't be read, the permission check now uses the billing account from the notification instead of reporting `can_unlink=False`.
+
+### Verified on a real project
+- Project mode, live: a project was unlinked with only Billing Account Administrator on the billing account.
+- Billing-account mode, simulation: the permission check, `would_unlink`, `kept_projects`, `unmatched_excluded`, the host-project ERROR and the allow-list all behaved as documented.
+
 ## 1.1.0 (unreleased)
 
 Backward compatible: an existing deployment keeps working with the same environment variables.
